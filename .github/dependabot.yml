@@ -1,0 +1,8 @@
+# The Telegram dependencies are pinned in the script header of bin/tg-inbox,
+# which Dependabot cannot read: they are bumped by hand, with the tests.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

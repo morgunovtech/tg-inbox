@@ -1640,7 +1640,7 @@ async def t_fix_sent(ctx: Ctx, fixes: list) -> dict:
         try:
             with ctx.tg.fixing(msg_id):
                 await (ctx.tg.unsend(peer, msg_id) if text is None else ctx.tg.edit(peer, msg_id, text))
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — sorted: one message's refusal, or the whole call stops
             if isinstance(e, Fail) or stops_the_call(e):
                 f = e if isinstance(e, Fail) else telegram_error(e)  # a bug goes up as it is
                 already = ', '.join(f'chat {d["chat"]} #{d["message_id"]} {d["done"]}' for d in done if 'done' in d)

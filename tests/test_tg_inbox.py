@@ -243,8 +243,9 @@ class FakeTelegram:
         self.downloads, self.media_mode = [], False
         self.download_fails = self.download_gives_nothing = False
         self.scheduled, self.saved_folders, self.save_fails = [], [], None
+        self.scheduled_calls, self.scheduled_fails = [], None
         self.fixable, self.fixed, self.fix_fails = None, [], {}
-        self.group_top_calls = 0
+        self.group_top_calls, self.slow = 0, 0
 
     @contextlib.contextmanager
     def writing(self):
@@ -278,7 +279,22 @@ class FakeTelegram:
         return self.me
 
     async def dialogs(self, limit):
-        return [d for d in self.dialog_list if not d.archived] + [d for d in self.dialog_list if d.archived][:0]
+        if self.slow:
+            await asyncio.sleep(self.slow)
+        return [d for d in self.dialog_list if not d.archived][:limit]
+
+    async def scheduled_list(self, peer):
+        """What waits in a chat's scheduled list: the texts send() put there."""
+        self.scheduled_calls.append(peer)
+        if self.scheduled_fails:
+            raise self.scheduled_fails
+        out = []
+        for i, (to, text, when) in enumerate(self.scheduled, 1):
+            if to == peer:
+                m = Msg(7000 + i, text, out=True)
+                m.date = when
+                out.append(m)
+        return out
 
     async def folders(self):
         return self.filters
@@ -367,6 +383,8 @@ class FakeTelegram:
 
     async def history(self, peer, limit, before_id, after_id):
         peer = peer if isinstance(peer, (int, str)) else inbox.pid(peer)  # an entity of common_chats
+        if isinstance(peer, str) and self._dialog(peer) is not None:
+            peer = inbox.pid(self._dialog(peer).entity)  # an @username is the same chat as its id
         self.history_calls.append((peer, limit, before_id, after_id))
         msgs = self.histories.get(peer, [])
         if after_id is not None:  # forward: the first ones after the cursor
@@ -390,13 +408,12 @@ class FakeTelegram:
                                    'exclude': [inbox.pid(x) for x in exclude]})
 
     async def send(self, peer, text, reply_to, schedule=None):
+        assert self.writes, 'send outside writing()'
+        if self.send_fails:  # True: Telegram said no, the request changed nothing; an exception: that one
+            raise RPCError('SEND_FAILED') if self.send_fails is True else self.send_fails
         if schedule is not None:
-            assert self.writes, 'send outside writing()'
             self.scheduled.append((peer, text, schedule))
             return 7000 + len(self.scheduled)
-        assert self.writes, 'send outside writing()'
-        if self.send_fails:
-            raise RuntimeError('send failed')
         self.sent.append((peer, text, reply_to))
         if self.after_send:
             self.after_send(self)
@@ -412,15 +429,15 @@ class FakeTelegram:
 
     async def react(self, peer, msg_id, emoji):
         assert self.writes, 'reaction outside writing()'
-        if self.react_fails:
-            raise RuntimeError('REACTION_INVALID')
+        if self.react_fails:  # True: Telegram refuses the emoji; an exception: that one
+            raise RPCError('REACTION_INVALID') if self.react_fails is True else self.react_fails
         self.reactions.append((peer, msg_id, emoji))
         if self.after_react:
             self.after_react(self)
 
     async def read(self, peer, up_to):
         assert self.writes, 'read mark outside writing()'
-        if self.read_fails:
+        if self.read_fails is True or (isinstance(self.read_fails, set) and peer in self.read_fails):
             raise RuntimeError('read failed')
         self.read_marks.append((peer, up_to))
 
@@ -456,6 +473,25 @@ class Base(unittest.TestCase):
 
     def journal(self):
         return [json.loads(line) for line in inbox.audit_path().read_text('utf8').splitlines()]
+
+
+class Sending(Base):
+    """send_replies takes a chat only after read_chat or read_chats showed it. The tests of a send
+    start with the account's chats read, and look at the journal from there on."""
+
+    READ = (11, 12, 13, -1000000000500)
+
+    def setUp(self):
+        super().setUp()
+        self.tg.histories[11] = [Msg(104, 'Привет'), Msg(105, 'Когда будет готово?')]
+        for chat in self.READ:
+            self.tg.histories.setdefault(chat, [self.tg._dialog(chat).message])
+        self.payload('read_chats', chats=list(self.READ))
+        self.read_lines = len(super().journal())
+        self.tg.history_calls.clear()
+
+    def journal(self):
+        return super().journal()[self.read_lines:]
 
 
 # --- text that other people wrote --------------------------------------------------
@@ -574,7 +610,8 @@ class Guard(unittest.TestCase):
                      'messages.SearchRequest', 'messages.SearchGlobalRequest', 'messages.GetDialogFiltersRequest',
                      'users.GetUsersRequest', 'users.GetFullUserRequest', 'contacts.ResolveUsernameRequest',
                      'updates.GetStateRequest', 'updates.GetDifferenceRequest', 'messages.GetUnreadMentionsRequest',
-                     'messages.GetCommonChatsRequest', 'messages.GetMessagesRequest', 'channels.GetMessagesRequest'):
+                     'messages.GetCommonChatsRequest', 'messages.GetMessagesRequest', 'channels.GetMessagesRequest',
+                     'messages.GetScheduledHistoryRequest'):
             module, cls = name.split('.')
             self.assertEqual(self.run_call(fake_request(module, cls)), 'ok', name)
 
@@ -875,7 +912,7 @@ class Search(Base):
         self.assertIsNone(self.tg.searched[-1][1])
 
 
-class SendReplies(Base):
+class SendReplies(Sending):
     def test_sends_and_marks_read_up_to_what_was_seen(self):
         p = self.payload('send_replies', replies=[{'chat': 11, 'text': 'В пятницу', 'seen_up_to': 105},
                                                   {'chat': 12, 'text': 'Спасибо, отвечу завтра', 'seen_up_to': 201,
@@ -925,7 +962,7 @@ class SendReplies(Base):
     def test_sends_an_hour_ago_no_longer_count(self):
         old = (dt.datetime.now(dt.UTC) - dt.timedelta(minutes=61)).replace(microsecond=0).isoformat()
         line = json.dumps({'ts': old, 'tool': 'send_replies', 'phase': 'sent', 'chat': 1})
-        inbox.audit_path().parent.mkdir(parents=True)
+        inbox.audit_path().parent.mkdir(parents=True, exist_ok=True)
         inbox.audit_path().write_text((line + '\n') * 60)
         self.assertEqual(inbox.sends_last_hour(), 0)
 
@@ -1101,7 +1138,7 @@ def later(**delta):
     return (NOW + dt.timedelta(**delta)).astimezone(dt.timezone(dt.timedelta(hours=5))).isoformat()
 
 
-class Schedule(Base):
+class Schedule(Sending):
     def test_a_text_is_scheduled_and_the_chat_marked_read(self):
         when = later(hours=20)
         p = self.payload('send_replies', replies=[{'chat': 11, 'text': 'Доброе утро', 'seen_up_to': 105,
@@ -1514,6 +1551,7 @@ class WaitingContext(Base):
         p = self.payload('waiting_for_reply', hide_closed=True)
         self.assertEqual([c['chat'] for c in p['chats']], [-1000000000500])  # Анна closed, the stranger unsolicited
         self.assertEqual((p['hidden_closed'], p['waiting']), (2, 3))
+        self.assertEqual(p['hidden_by'], {'likely_closed': 1, 'unsolicited': 1})  # which noise, not only how much
 
     def test_hide_closed_fills_the_limit_from_further_down(self):
         self.tg.by_id[101].message = 'Готово'
@@ -1989,6 +2027,1227 @@ class Protocol(Base):
         self.assertIn('tg-inbox login', r['content'][0]['text'])
 
 
+# --- 1.5.0: what a send needs to know, and what it says when it does not know ---------
+
+
+def write_config(doc):
+    inbox.config_path().parent.mkdir(parents=True, exist_ok=True)
+    inbox.config_path().write_text(doc if isinstance(doc, str) else json.dumps(doc, ensure_ascii=False), 'utf8')
+
+
+class ReadReceipt(Base):
+    """A chat is answered only after read_chat or read_chats showed it, and only as it was shown."""
+
+    def setUp(self):
+        super().setUp()
+        self.tg.histories[11] = [Msg(103, 'Добрый день'), Msg(104, 'Привет'), Msg(105, 'Когда будет готово?')]
+        self.tg.histories[12] = [Msg(201, 'Здравствуйте, предложение')]
+        self.reply = {'chat': 11, 'text': 'В пятницу', 'seen_up_to': 105}
+
+    def test_a_chat_nobody_read_is_not_answered(self):
+        self.payload('waiting_for_reply')  # a line of a list is not the chat
+        self.payload('list_chats')
+        self.assertIn('has not shown its messages up to #105', self.error('send_replies', replies=[self.reply]))
+        self.assertEqual(self.tg.sent, [])
+        self.payload('read_chat', chat=11)
+        self.assertEqual(self.payload('send_replies', replies=[self.reply])['sent'][0]['message_id'], 9001)
+
+    def test_a_read_of_another_chat_proves_nothing(self):
+        self.payload('read_chat', chat=12)
+        self.assertIn('has not shown', self.error('send_replies', replies=[self.reply]))
+        self.assertEqual(self.tg.sent, [])
+
+    def test_an_older_page_is_not_a_read_of_the_newest_message(self):
+        self.payload('read_chat', chat=11, before_id=105)  # #103 and #104 only
+        self.assertIn('has not shown its messages up to #105', self.error('send_replies', replies=[self.reply]))
+
+    def test_the_journal_keeps_ids_and_a_count_never_a_text(self):
+        self.payload('read_chats', chats=[11, 12])
+        done = self.journal()[-1]
+        self.assertEqual(done['seen'], {'11': [103, 105, 3, 0], '12': [201, 201, 1, 0]})
+        self.assertNotIn('готово', json.dumps(done, ensure_ascii=False))
+        self.assertEqual(inbox.read_receipt(11, 105), (103, 105, 3, 0))
+        self.assertIsNone(inbox.read_receipt(11, 104))
+        self.assertIsNone(inbox.read_receipt(11, 105, now=time.time() + (inbox.READ_HOURS + 1) * 3600))  # too long ago
+
+    def test_a_failed_read_is_no_receipt(self):
+        write_config({'account_id': ME, 'exclude': [11]})
+        self.error('read_chat', chat=11)
+        self.assertIsNone(inbox.read_receipt(11, 105))
+
+    def test_an_edit_after_the_read_stops_the_send(self):
+        self.payload('read_chat', chat=11)
+        self.tg.histories[11][2].message = 'Когда будет готово? Или отменяем?'
+        self.tg.histories[11][2].edit_date = NOW + dt.timedelta(minutes=1)
+        said = self.error('send_replies', replies=[self.reply])
+        self.assertIn('stale_context', said)
+        self.assertIn('#105 was edited', said)
+        self.assertEqual((self.tg.sent, self.tg.read_marks), ([], []))
+        self.assertNotIn('intent', [e['phase'] for e in self.journal()])  # stopped before anything was promised
+        self.payload('read_chat', chat=11)  # shown again: the owner sees the new text
+        self.assertEqual(len(self.payload('send_replies', replies=[self.reply])['sent']), 1)
+
+    def test_an_edit_of_an_older_message_of_the_page_stops_it_too(self):
+        self.payload('read_chat', chat=11)
+        self.tg.histories[11][0].edit_date = int((NOW + dt.timedelta(minutes=1)).timestamp())  # Telegram's own stamp
+        self.assertIn('#103 was edited', self.error('send_replies', replies=[self.reply]))
+
+    def test_a_message_edited_before_the_read_is_fine(self):
+        self.tg.histories[11][1].edit_date = NOW - dt.timedelta(minutes=5)
+        self.payload('read_chat', chat=11)
+        self.assertEqual(len(self.payload('send_replies', replies=[self.reply])['sent']), 1)
+
+    def test_a_new_reaction_on_a_message_is_not_an_edit(self):
+        self.payload('read_chat', chat=11)
+        self.tg.histories[11][2].edit_date, self.tg.histories[11][2].edit_hide = NOW + dt.timedelta(minutes=1), True
+        self.assertEqual(len(self.payload('send_replies', replies=[self.reply])['sent']), 1)
+
+    def test_a_deleted_message_stops_the_send(self):
+        self.payload('read_chat', chat=11)
+        del self.tg.histories[11][1]
+        said = self.error('send_replies', replies=[self.reply])
+        self.assertIn('stale_context', said)
+        self.assertIn('deleted', said)
+        self.assertEqual(self.tg.sent, [])
+
+    def test_a_deleted_message_is_seen_when_older_ones_fill_the_page(self):
+        self.payload('read_chat', chat=11, limit=2)  # #104 and #105
+        del self.tg.histories[11][1]  # the same two newest are now #103 and #105
+        self.assertIn('stale_context', self.error('send_replies', replies=[self.reply]))
+
+    def test_one_stale_chat_stops_the_whole_batch(self):
+        self.payload('read_chats', chats=[11, 12])
+        self.tg.histories[12][0].edit_date = NOW + dt.timedelta(minutes=1)
+        said = self.error('send_replies', replies=[self.reply, {'chat': 12, 'text': 'Спасибо', 'seen_up_to': 201}])
+        self.assertIn('chat 12: stale_context', said)
+        self.assertEqual(self.tg.sent, [])
+
+    def test_reply_to_is_a_message_of_this_chat_that_was_seen(self):
+        self.payload('read_chat', chat=11)
+        self.assertIn('reply_to #106 is past seen_up_to', self.error('send_replies', replies=[{**self.reply, 'reply_to': 106}]))
+        self.assertIn('has no message #50 (reply_to)', self.error('send_replies', replies=[{**self.reply, 'reply_to': 50}]))
+        self.assertEqual(self.tg.sent, [])
+        self.tg.messages[(11, 50)] = Msg(50, 'старое')  # older than the page read, and of this chat
+        self.payload('send_replies', replies=[{**self.reply, 'reply_to': 50}])
+        self.assertEqual(self.tg.sent, [(11, 'В пятницу', 50)])
+
+    def test_react_to_is_a_message_of_this_chat(self):
+        self.payload('read_chat', chat=11)
+        self.assertIn('has no message #50 (react_to)', self.error('send_replies', replies=[
+            {'chat': 11, 'reaction': '👍', 'react_to': 50, 'seen_up_to': 105}]))
+        self.assertEqual(self.tg.reactions, [])
+        self.payload('send_replies', replies=[{'chat': 11, 'reaction': '👍', 'react_to': 103, 'seen_up_to': 105}])
+        self.assertEqual(self.tg.reactions, [(11, 103, '👍')])
+
+
+class UnknownOutcome(Sending):
+    """A send that got no answer may have arrived: it is never called «not sent» and never repeated blindly."""
+
+    def test_a_lost_connection_leaves_the_text_unknown(self):
+        self.tg.send_fails = ConnectionError('Connection to Telegram failed')
+        said = self.error('send_replies', replies=[{'chat': 11, 'text': 'В пятницу', 'seen_up_to': 105}])
+        self.assertIn('whether it arrived is unknown', said)
+        self.assertIn('Do not send it again', said)
+        self.assertIn('chat 11 (text: outcome unknown)', said)
+        log = self.journal()
+        self.assertEqual([e['phase'] for e in log], ['start', 'intent', 'unknown', 'done'])
+        self.assertEqual((log[-1]['ok'], log[-1]['sent']), (False, [{'chat': 11, 'unknown': 'text'}]))
+        self.assertEqual(inbox.sends_last_hour(), 1)  # it may have gone: the hour counts it
+        self.assertEqual(inbox.sent_recently(), set())  # no id: nothing for fix_sent to touch
+        self.assertNotIn('пятницу', json.dumps(log, ensure_ascii=False))
+
+    def test_a_timeout_is_unknown_too(self):
+        self.tg.send_fails = TimeoutError()
+        self.assertIn('outcome unknown', self.error('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105}]))
+
+    def test_an_error_that_is_not_telegrams_answer_is_unknown(self):
+        self.tg.send_fails = RuntimeError('boom')
+        self.assertIn('outcome unknown', self.error('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105}]))
+
+    def test_telegrams_refusal_is_not_unknown(self):
+        self.tg.send_fails = True  # an RPC error: Telegram answered no
+        said = self.error('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105}])
+        self.assertNotIn('unknown', said)
+        self.assertEqual([e['phase'] for e in self.journal()], ['start', 'intent', 'done'])
+        self.assertEqual(inbox.sends_last_hour(), 0)
+
+    def test_the_rest_of_the_batch_does_not_go_after_an_unknown(self):
+        self.tg.send_fails = ConnectionError()
+        said = self.error('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105},
+                                                   {'chat': 12, 'text': 'б', 'seen_up_to': 201}])
+        self.assertIn('chat 11', said)
+        self.assertNotIn('chat 12 (', said)
+        self.assertEqual((self.tg.sent, self.tg.read_marks), ([], []))
+
+    def test_what_went_before_an_unknown_is_still_listed(self):
+        def break_after_first(tg):
+            tg.send_fails = ConnectionError()
+        self.tg.after_send = break_after_first
+        said = self.error('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105},
+                                                   {'chat': 12, 'text': 'б', 'seen_up_to': 201}])
+        self.assertIn('chat 11 (#9001)', said)
+        self.assertIn('chat 12 (text: outcome unknown)', said)
+        self.assertEqual(inbox.sends_last_hour(), 2)
+
+    def test_a_reaction_with_no_answer_is_unknown_and_its_text_does_not_go(self):
+        self.tg.react_fails = ConnectionError()
+        said = self.error('send_replies', replies=[{'chat': 11, 'reaction': '👍', 'text': 'а', 'seen_up_to': 105}])
+        self.assertIn('the reaction left, and no answer came back', said)
+        self.assertEqual(self.tg.sent, [])
+        self.assertEqual(self.journal()[-1]['sent'], [{'chat': 11, 'unknown': 'reaction'}])
+
+    def test_a_scheduled_text_with_no_answer_points_at_the_scheduled_list(self):
+        self.tg.send_fails = ConnectionError()
+        said = self.error('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105,
+                                                    'schedule_at': later(hours=3)}])
+        self.assertIn('look at its scheduled messages in Telegram', said)
+        self.assertEqual(self.journal()[-1]['sent'], [{'chat': 11, 'unknown': 'scheduled text'}])
+
+    def test_a_blind_repeat_of_an_unknown_send_is_refused_when_it_arrived(self):
+        """The text did arrive: the chat has a newer message, and seen_up_to of the old read no longer fits."""
+        self.tg.send_fails = ConnectionError()
+        reply = {'chat': 11, 'text': 'В пятницу', 'seen_up_to': 105}
+        self.error('send_replies', replies=[reply])
+        arrived = Msg(106, 'В пятницу', out=True)
+        self.tg.histories[11].append(arrived)
+        self.tg._dialog(11).message, self.tg._dialog(11).dialog.top_message = arrived, 106
+        self.tg.send_fails = None
+        self.assertIn('newer than #105', self.error('send_replies', replies=[reply]))
+        self.assertEqual(self.tg.sent, [])
+
+
+class ScheduledTwice(Sending):
+    def test_the_same_text_is_not_scheduled_twice(self):
+        reply = {'chat': 11, 'text': 'Доброе утро', 'seen_up_to': 105, 'schedule_at': later(hours=20)}
+        self.payload('send_replies', replies=[reply])
+        said = self.error('send_replies', replies=[{**reply, 'text': ' Доброе утро\n'}])
+        self.assertIn('already waits in its scheduled messages', said)
+        self.assertEqual(len(self.tg.scheduled), 1)
+        self.payload('send_replies', replies=[{**reply, 'text': 'И напомню про отчёт'}])  # another text is another message
+        self.assertEqual(len(self.tg.scheduled), 2)
+
+    def test_a_reminder_to_saved_messages_is_not_scheduled_twice(self):
+        reply = {'chat': 'me', 'text': 'Позвонить в банк', 'schedule_at': later(hours=2)}
+        self.payload('send_replies', replies=[reply])
+        self.assertIn('already waits', self.error('send_replies', replies=[reply]))
+        self.assertEqual(self.tg.scheduled_calls, ['me', 'me'])
+
+    def test_a_text_sent_now_does_not_look_at_the_scheduled_list(self):
+        self.payload('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105}])
+        self.assertEqual(self.tg.scheduled_calls, [])
+
+    def test_a_scheduled_list_that_cannot_be_read_schedules_nothing(self):
+        self.tg.scheduled_fails = inbox.Fail(inbox.ERROR, 'Telegram: TimeoutError')
+        self.error('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105, 'schedule_at': later(hours=2)}])
+        self.assertEqual(self.tg.scheduled, [])
+
+    def test_the_chat_shows_what_waits_and_the_list_says_a_reply_is_scheduled(self):
+        when = later(hours=20)
+        self.payload('send_replies', replies=[{'chat': 11, 'text': 'Доброе утро', 'seen_up_to': 105, 'schedule_at': when}])
+        self.assertEqual(self.journal()[2]['due'], int(dt.datetime.fromisoformat(when).timestamp()))
+        p = self.payload('read_chat', chat=11)
+        self.assertEqual([(m['id'], m['text']) for m in p['scheduled']], [(7001, 'Доброе утро')])
+        self.assertRegex(p['scheduled'][0]['for'], r'^\d{4}-\d\d-\d\dT\d\d:\d\dZ$')
+        anna = next(c for c in self.payload('waiting_for_reply')['chats'] if c['chat'] == 11)
+        self.assertRegex(anna['scheduled_reply'], r'^\d{4}-\d\d-\d\dT')
+        self.assertNotIn('scheduled', self.payload('read_chat', chat=12))  # nothing scheduled there: no request
+        self.assertNotIn('утро', inbox.audit_path().read_text('utf8'))
+
+    def test_a_scheduled_text_whose_time_passed_is_no_longer_named(self):
+        when = later(hours=20)
+        self.payload('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105, 'schedule_at': when}])
+        self.assertEqual(list(inbox.scheduled_by_journal()), [11])
+        self.assertEqual(inbox.scheduled_by_journal(now=time.time() + 21 * 3600), {})
+
+    def test_the_messages_stay_when_the_scheduled_list_cannot_be_read(self):
+        self.payload('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105, 'schedule_at': later(hours=2)}])
+        self.tg.scheduled_fails = RPCError('PEER_ID_INVALID')
+        p = self.payload('read_chat', chat=11)
+        self.assertEqual((p['scheduled'], len(p['messages'])), ('unavailable (PEER_ID_INVALID)', 2))
+
+
+class FirstMessage(Base):
+    def setUp(self):
+        super().setUp()
+        self.empty = User(30, 'Пустой', username='empty_person')
+        self.tg.dialog_list.append(Dialog(self.empty, None))  # Telegram has a dialog, no message in it
+
+    def test_an_empty_dialog_is_a_first_message(self):
+        p = self.payload('send_replies', replies=[{'chat': 'empty_person', 'text': 'Здравствуйте'}])
+        self.assertEqual(p['sent'], [{'chat': 30, 'new_chat': True, 'contact': False, 'message_id': 9001, 'length': 12}])
+        self.assertTrue(next(e for e in self.journal() if e['phase'] == 'sent')['new'])
+        self.assertEqual(inbox.sends_last_hour(new_only=True), 1)
+
+    def test_it_takes_no_cursor_no_quote_and_no_reaction(self):
+        for extra, why in (({'seen_up_to': 5}, 'leave seen_up_to out'), ({'reply_to': 5}, 'no message to quote')):
+            self.assertIn(why, self.error('send_replies', replies=[{'chat': 'empty_person', 'text': 'а', **extra}]))
+        self.assertIn('no message to react to', self.error('send_replies', replies=[
+            {'chat': 'empty_person', 'reaction': '👍'}]))
+        self.assertEqual((self.tg.sent, self.tg.reactions), ([], []))
+
+    def test_the_limit_of_new_chats_counts_empty_dialogs(self):
+        for i in range(inbox.NEW_CHATS_PER_HOUR):
+            inbox.audit({'tool': 'send_replies', 'phase': 'sent', 'chat': 900 + i, 'message_id': 1, 'new': True})
+        self.assertIn('new chats an hour', self.error('send_replies', replies=[{'chat': 'empty_person', 'text': 'а'}]))
+        self.assertEqual(self.tg.sent, [])
+
+
+class MarkReadPartly(Base):
+    def test_a_failure_half_way_names_what_was_marked(self):
+        self.tg.read_fails = {11}
+        said = self.error('mark_read', chats=[{'chat': 12, 'up_to': 201}, {'chat': 11, 'up_to': 105},
+                                               {'chat': 13, 'up_to': 301}])
+        self.assertIn('Already marked read: chat 12 up to #201.', said)
+        self.assertNotIn('chat 13', said)
+        self.assertEqual(self.tg.read_marks, [(12, 201)])
+        self.assertEqual(self.journal()[-1]['marked'], [12])
+
+    def test_nothing_marked_nothing_claimed(self):
+        self.tg.read_fails = True
+        self.assertNotIn('Already marked', self.error('mark_read', chats=[{'chat': 12, 'up_to': 201}]))
+        self.assertNotIn('marked', self.journal()[-1])
+
+
+class Deadline(Base):
+    def test_a_read_that_hangs_is_stopped_and_says_so(self):
+        self.tg.slow = 5
+        with mock.patch.object(inbox, 'CALL_SECONDS', 0.05):
+            said = self.error('list_chats')
+        self.assertIn('got no answer in 0.05 s and was stopped; nothing was changed', said)
+        self.assertFalse(self.journal()[-1]['ok'])
+
+    def test_a_write_has_no_deadline(self):
+        """Stopping a send half-way would leave its outcome unknown: a write runs to its answer."""
+        real = self.tg.read
+
+        async def slow_read(peer, up_to):
+            await asyncio.sleep(0.2)
+            await real(peer, up_to)
+        self.tg.read = slow_read
+        with mock.patch.object(inbox, 'CALL_SECONDS', 0.05), mock.patch.object(inbox, 'MEDIA_SECONDS', 0.05):
+            self.payload('mark_read', chats=[{'chat': 12, 'up_to': 201}])
+        self.assertEqual(self.tg.read_marks, [(12, 201)])
+
+    def test_a_write_that_times_out_is_not_called_unchanged(self):
+        real = self.tg.read
+
+        async def second_times_out(peer, up_to):
+            if peer == 11:
+                raise TimeoutError
+            await real(peer, up_to)
+        self.tg.read = second_times_out
+        with contextlib.redirect_stderr(io.StringIO()):
+            said = self.error('mark_read', chats=[{'chat': 12, 'up_to': 201}, {'chat': 11, 'up_to': 105}])
+        self.assertNotIn('nothing was changed', said)
+        self.assertIn('Already marked read: chat 12 up to #201.', said)
+
+
+# --- 1.5.0: an answer that fits, and says what it did not cover ----------------------
+
+
+def long_chat(n=40, size=3000):
+    """A chat whose page is larger than one answer: n messages of `size` characters."""
+    return [Msg(1000 + i, f'{i} ' + 'я' * size, ago=dt.timedelta(minutes=n - i)) for i in range(n)]
+
+
+def answer_size(result):
+    return sum(len(c['text']) for c in result['content'])
+
+
+class Pages(Base):
+    def setUp(self):
+        super().setUp()
+        self.tg.histories[11] = long_chat()
+        top = self.tg.histories[11][-1]
+        self.tg._dialog(11).message, self.tg._dialog(11).dialog.top_message = top, top.id
+
+    def test_a_page_too_large_keeps_the_newest_and_says_truncated(self):
+        r = self.call('read_chat', chat=11, limit=40)
+        self.assertLessEqual(answer_size(r), inbox.BATCH_CHARS)
+        p = json.loads(r['content'][0]['text'])['payload']
+        ids = [m['id'] for m in p['messages']]
+        self.assertTrue(p['truncated'])
+        self.assertEqual(ids, list(range(ids[0], 1040)))  # the newest ones, none skipped
+        self.assertGreater(ids[0], 1000)
+        self.assertEqual((p['seen_up_to'], p['more_before'], p['more_after']), (1039, ids[0], None))
+        self.assertEqual(self.journal()[-1]['seen'], {'11': [ids[0], 1039, len(ids), 0]})  # the receipt: what was shown
+        older = self.payload('read_chat', chat=11, limit=40, before_id=p['more_before'])
+        self.assertEqual(older['messages'][-1]['id'], ids[0] - 1)  # the cursor continues where the page stopped
+
+    def test_a_forward_page_keeps_the_oldest_and_continues_after_them(self):
+        p = self.payload('read_chat', chat=11, limit=40, after_id=999)
+        ids = [m['id'] for m in p['messages']]
+        self.assertEqual((ids[0], p['truncated'], p['more_after'], p['more_before']), (1000, True, ids[-1], None))
+        self.assertLess(ids[-1], 1039)
+        self.assertEqual(self.payload('read_chat', chat=11, limit=40, after_id=p['more_after'])['messages'][0]['id'], ids[-1] + 1)
+
+    def test_a_page_that_fits_is_whole_and_not_marked(self):
+        p = self.payload('read_chat', chat=11, limit=5)
+        self.assertNotIn('truncated', p)
+        self.assertEqual((len(p['messages']), p['more_before']), (5, 1035))
+
+    def test_one_message_larger_than_the_answer_is_cut_with_a_mark(self):
+        out = [{'id': 1, 'from': 'them', 'text': 'я' * 5000}]
+        self.assertEqual(inbox.fit_page(out, 1000, False), (0, 1, True))
+        self.assertLessEqual(len(json.dumps(out[0], ensure_ascii=False)), 1000)
+        self.assertTrue(out[0]['cut'])
+        self.assertIn('5000 characters in all', out[0]['text'])
+        small = [{'id': 1, 'text': 'а'}, {'id': 2, 'text': 'б'}]
+        self.assertEqual(inbox.fit_page(small, 1000, False), (0, 2, False))
+        self.assertEqual(inbox.fit_page(small, 30, False), (1, 2, True))  # back: the newest stays
+        self.assertEqual(inbox.fit_page(small, 30, True), (0, 1, True))  # forward: the oldest stays
+
+    def test_read_chats_keeps_the_first_chat_within_the_answer(self):
+        self.tg.histories[12] = [Msg(201, 'Здравствуйте, предложение')]
+        r = self.call('read_chats', chats=[11, 12], limit=40)
+        self.assertLessEqual(answer_size(r), inbox.BATCH_CHARS)
+        p = json.loads(r['content'][0]['text'])['payload']
+        self.assertTrue(p['chats'][0]['truncated'])
+
+    def test_a_chat_that_did_not_fit_was_not_shown_and_cannot_be_answered(self):
+        self.tg.histories[12] = long_chat()
+        top = self.tg.histories[12][-1]
+        self.tg._dialog(12).message, self.tg._dialog(12).dialog.top_message = top, top.id
+        p = self.payload('read_chats', chats=[11, 12], limit=40)
+        self.assertEqual(([c['chat'] for c in p['chats']], p['not_read']), ([11], [12]))
+        self.assertEqual(list(self.journal()[-1]['seen']), ['11'])
+        self.assertIn('chat 12: read_chat or read_chats has not shown', self.error('send_replies', replies=[
+            {'chat': 12, 'text': 'а', 'seen_up_to': top.id}]))
+
+
+class Coverage(Base):
+    """An answer that looked at part of the account says so: silence must not read as «nothing there»."""
+
+    FAMILY_ID = -1000000000500
+
+    def test_the_scan_limit_is_said_when_it_is_reached(self):
+        self.assertNotIn('scan_limit_reached', self.payload('list_chats'))
+        self.assertNotIn('scan_limit_reached', self.payload('waiting_for_reply'))
+        self.tg.dialog_list += [Dialog(User(5000 + i, f'Имя {i}'), Msg(1, 'вопрос', ago=dt.timedelta(days=1, minutes=i)))
+                                for i in range(inbox.DIALOG_SCAN)]
+        p = self.payload('list_chats', unread_only=False, limit=1)
+        self.assertTrue(p['scan_limit_reached'])
+        self.assertEqual(p['scanned'], inbox.DIALOG_SCAN - 4)  # the chats shown of them: four are never shown
+        w = self.payload('waiting_for_reply', limit=2)
+        self.assertEqual((w['scanned'], w['scan_limit_reached']), (p['scanned'], True))
+        self.assertEqual(w['not_looked_at'], w['waiting'] - 2)
+
+    def answered_in_family(self):
+        mine = Msg(810, 'Будет в пятницу', out=True, ago=dt.timedelta(minutes=10))
+        self.tg.histories[self.FAMILY_ID] = [Msg(805, 'и тут спрошу', from_id=PeerUser(11), ago=dt.timedelta(minutes=30)), mine]
+        family = self.tg._dialog(self.FAMILY_ID)
+        family.message, family.dialog.top_message = mine, 810
+
+    def anna(self):
+        return next(c for c in self.payload('waiting_for_reply')['chats'] if c['chat'] == 11)
+
+    def test_an_answer_found_in_part_of_the_shared_groups_is_partial(self):
+        self.answered_in_family()
+        self.assertNotIn('partial', self.anna()['answered_elsewhere'])
+        self.tg.common_totals[11] = 150  # Telegram handed over the first hundred of them
+        self.assertTrue(self.anna()['answered_elsewhere']['partial'])
+
+    def test_no_answer_found_in_part_of_the_groups_is_unchecked_not_none(self):
+        self.tg.common_totals[11] = 150
+        p = self.payload('waiting_for_reply')
+        self.assertNotIn('answered_elsewhere', next(c for c in p['chats'] if c['chat'] == 11))
+        self.assertEqual(p['elsewhere_unchecked'], 1)
+        self.tg.histories[11] = [Msg(105, 'Когда будет готово?')]
+        self.assertTrue(self.payload('read_chat', chat=11)['elsewhere_unchecked'])
+
+    def test_a_day_not_looked_through_is_greeted_unchecked(self):
+        n = inbox.GREET_LOOK + 5
+        self.tg.histories[11] = [Msg(2000 + i, 'ещё вопрос', ago=dt.timedelta(seconds=n - i)) for i in range(n)]
+        p = self.payload('read_chat', chat=11, limit=2)
+        self.assertTrue(p['greeted_unchecked'])  # the start of today was not reached
+        self.assertNotIn('greeted_today', p)
+        self.tg.histories[11] = self.tg.histories[11][-3:]  # a short day, seen whole: «no hello yet» is known
+        self.assertNotIn('greeted_unchecked', self.payload('read_chat', chat=11, limit=30))
+
+    def test_an_old_promise_of_the_owner_is_listed_past_the_days_asked(self):
+        oleg = self.tg._dialog(13)
+        oleg.message = Msg(301, 'Вернусь с ответом завтра', out=True, ago=dt.timedelta(days=30))
+        p = self.payload('waiting_for_reply', days=14)
+        rec = next(c for c in p['chats'] if c['chat'] == 13)
+        self.assertEqual((rec['why'], rec['promise_overdue'], rec['promised']), (inbox.OWN_PROMISE, True, 'завтра'))
+        oleg.message = Msg(301, 'Вернусь с ответом завтра', out=True, ago=dt.timedelta(days=inbox.PROMISE_DAYS + 5))
+        self.assertNotIn(13, [c['chat'] for c in self.payload('waiting_for_reply', days=14)['chats']])
+
+    def test_their_promise_is_said_and_when_it_is_due(self):
+        anna = self.tg._dialog(11)
+        anna.message = Msg(105, 'Пришлю договор завтра', ago=dt.timedelta(hours=1))
+        rec = self.anna()
+        self.assertEqual(rec['they_promised'], 'завтра')
+        self.assertNotIn('their_promise_due', rec)
+        anna.message = Msg(105, 'Пришлю договор завтра', ago=dt.timedelta(days=4))
+        self.assertTrue(self.anna()['their_promise_due'])
+
+    def test_read_chat_names_the_promises_of_the_page(self):
+        self.tg.histories[11] = [Msg(103, 'Пришлю отчёт завтра', out=True, ago=dt.timedelta(days=3)),
+                                 Msg(104, 'Жду', ago=dt.timedelta(days=2)),
+                                 Msg(105, 'Сможешь через час?', ago=dt.timedelta(minutes=20)),
+                                 Msg(106, 'Отправлю через час', ago=dt.timedelta(minutes=10))]
+        got = self.payload('read_chat', chat=11)['promises']
+        self.assertEqual([(g['id'], g['from'], g['promised'], g.get('overdue')) for g in got],
+                         [(103, 'me', 'завтра', True), (106, 'them', 'через час', None)])
+        self.assertRegex(got[1]['due'], r'^\d{4}-\d\d-\d\dT\d\d:\d\dZ$')
+        self.tg.histories[11] = [Msg(105, 'Когда будет готово?')]
+        self.assertNotIn('promises', self.payload('read_chat', chat=11))
+
+
+TASHKENT = dt.timezone(dt.timedelta(hours=5))
+
+
+def at(text, when, out=True):
+    m = Msg(1, text, out=out)
+    m.date = when
+    return m
+
+
+class PromiseTimes(unittest.TestCase):
+    def test_a_time_counted_from_the_message(self):
+        for text, seconds in (('Напишу через 30 минут', 1800), ('вернусь через час', 3600), ('Через полчаса отправлю', 1800),
+                              ('гляну через пару часов', 7200), ('через 2 часа пришлю', 7200), ('через минуту', 60),
+                              ('через пятнадцать минут', 900), ("I'll reply in an hour", 3600),
+                              ('will send in 15 minutes', 900), ('back in half an hour', 1800), ('in two hours', 7200)):
+            self.assertEqual(inbox.promise_in(text)[1], seconds, text)
+        self.assertEqual(inbox.promise_in('Напишу через 30 минут')[0], 'через 30 минут')
+        self.assertIsNone(inbox.promise_in('Сможешь через час?'))
+        self.assertIsNone(inbox.promise_in('Это было в начале часа'))
+
+    def test_it_is_due_that_long_after_the_message_not_a_day_later(self):
+        said = dt.datetime(2026, 12, 17, 10, 0, tzinfo=dt.UTC)
+        self.assertEqual(inbox.promise_due(at('Вернусь через 30 минут', said)), ('через 30 минут', said + dt.timedelta(minutes=30)))
+        self.assertTrue(inbox.own_promise_due(at('Вернусь через 30 минут', said), said + dt.timedelta(minutes=31)))
+        self.assertFalse(inbox.own_promise_due(at('Вернусь через 30 минут', said), said + dt.timedelta(minutes=29)))
+
+    def test_today_ends_at_midnight_where_the_owner_lives(self):
+        said = dt.datetime(2026, 12, 17, 20, 30, tzinfo=dt.UTC)  # 01:30 on the 18th in Tashkent
+        self.assertEqual(inbox.promise_due(at('Сделаю сегодня', said), TASHKENT)[1],
+                         dt.datetime(2026, 12, 18, 19, 0, tzinfo=dt.UTC))  # midnight after the 18th there
+        self.assertEqual(inbox.promise_due(at('Сделаю сегодня', said), dt.UTC)[1], dt.datetime(2026, 12, 18, tzinfo=dt.UTC))
+        self.assertEqual(inbox.promise_due(at('Сделаю завтра', said), TASHKENT)[1],
+                         dt.datetime(2026, 12, 19, 19, 0, tzinfo=dt.UTC))
+        morning = dt.datetime(2026, 12, 17, 4, 0, tzinfo=dt.UTC)  # 09:00 in Tashkent
+        m = at('Пришлю сегодня', morning)
+        self.assertFalse(inbox.own_promise_due(m, morning + dt.timedelta(hours=14), TASHKENT))  # 23:00: still today
+        self.assertTrue(inbox.own_promise_due(m, morning + dt.timedelta(hours=16), TASHKENT))  # 01:00: the day is over
+
+    def test_a_message_with_no_date_promises_no_moment(self):
+        m = at('Вернусь завтра', None)
+        self.assertIsNone(inbox.promise_due(m))
+        self.assertFalse(inbox.own_promise_due(m, NOW))
+
+    def test_hellos_are_counted_by_the_owners_day(self):
+        hello = at('Привет!', dt.datetime(2026, 12, 17, 18, 30, tzinfo=dt.UTC))  # 23:30 on the 17th in Tashkent
+        now = dt.datetime(2026, 12, 17, 19, 30, tzinfo=dt.UTC)  # 00:30 on the 18th there
+        self.assertFalse(inbox.greeted([hello], now, TASHKENT))  # a new day: a hello is due again
+        self.assertTrue(inbox.greeted([hello], now, dt.UTC))
+
+    def test_the_time_zone_of_the_config_reaches_the_tools(self):
+        seen = {}
+
+        async def work(ctx):
+            seen['tz'] = ctx.tz
+            return {}
+        base = Base('setUp')
+        base.setUp()
+        self.addCleanup(base.doCleanups)
+        write_config({'account_id': ME, 'timezone': 'Asia/Tashkent'})
+        with mock.patch.dict(inbox.TOOLS['list_folders'], {'run': work}):
+            base.payload('list_folders')
+        self.assertEqual(seen['tz'].utcoffset(NOW), dt.timedelta(hours=5))
+
+
+# --- 1.5.0: the config, the read-only profile, closed folders, doctor ----------------
+
+
+class Config(Base):
+    def test_a_config_that_is_not_json_stops_everything(self):
+        write_config('{"exclude": [12],')  # cut short: which chats are closed is unknown
+        said = self.error('list_chats')
+        self.assertIn('cannot be read as JSON', said)
+        self.assertIn('nothing is done until then', said)
+        self.assertEqual(self.tg.history_calls, [])
+        self.assertEqual(inbox.config_path().read_text('utf8'), '{"exclude": [12],')  # and is not written over
+
+    def test_a_value_of_the_wrong_kind_stops_everything(self):
+        for doc, key in (({'exclude': '@anna'}, 'exclude'), ({'exclude': [True]}, 'exclude'), ({'exclude': [1.5]}, 'exclude'),
+                         ({'exclude': ['Анна Иванова']}, 'exclude'), ({'exclude': [{'chat': 11}]}, 'exclude'),
+                         ({'account_id': '1000'}, 'account_id'), ({'account_id': True}, 'account_id'),
+                         ({'read_only': 'yes'}, 'read_only'), ({'read_only': 1}, 'read_only'),
+                         ({'timezone': 'Mars/Phobos'}, 'timezone'), ({'timezone': 5}, 'timezone'), ({'timezone': ''}, 'timezone'),
+                         ({'exclude_folders': 'Работа'}, 'exclude_folders'), ({'exclude_folders': [3]}, 'exclude_folders'),
+                         ({'exclude_folders': ['']}, 'exclude_folders'),
+                         ({'session_dir': 5}, 'session_dir'), ({'credentials_file': ''}, 'credentials_file')):
+            write_config(doc)
+            said = self.error('list_chats')
+            self.assertIn(f'{key} in ', said, doc)
+        for doc in ('[]', '"text"', '5', 'null'):
+            write_config(doc)
+            self.assertIn('must be a JSON object', self.error('list_chats'), doc)
+
+    def test_a_broken_config_is_not_reported_as_read_only(self):
+        write_config('{')
+        self.assertIn('cannot be read as JSON', self.error('mark_read', chats=[{'chat': 12, 'up_to': 201}]))
+        self.assertEqual(self.tg.read_marks, [])
+        self.assertNotIn('mark_read', [t['name'] for t in inbox.tool_list()])  # and offers no write meanwhile
+
+    def test_the_config_as_documented_is_taken(self):
+        write_config({'account_id': ME, 'exclude': ['@anna', 12, '-1000000000500', ' 13 '], 'exclude_folders': [' Работа '],
+                      'timezone': 'Asia/Tashkent', 'read_only': False, 'session_dir': '~/tg', 'credentials_file': '~/keys'})
+        c = inbox.load_config()
+        self.assertEqual((c['exclude_ids'], c['exclude_names']), ({12, 13, -1000000000500}, {'anna'}))
+        self.assertEqual((c['exclude_folders'], c['read_only'], c['tz'].key), (['Работа'], False, 'Asia/Tashkent'))
+
+    def test_binding_the_account_keeps_the_other_keys_and_leaves_no_scraps(self):
+        write_config({'exclude': [12], 'timezone': 'Asia/Tashkent'})
+        self.payload('list_chats')
+        self.assertEqual(json.loads(inbox.config_path().read_text('utf8')),
+                         {'exclude': [12], 'timezone': 'Asia/Tashkent', 'account_id': ME})
+        self.assertEqual([f.name for f in inbox.config_path().parent.iterdir()], ['config.json'])
+
+    def test_a_write_that_fails_leaves_the_old_config_whole(self):
+        write_config({'exclude': [12]})
+        before = inbox.config_path().read_text('utf8')
+        with mock.patch.object(inbox.os, 'replace', side_effect=OSError('disk full')), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(self.call('list_chats')['isError'])
+        self.assertEqual(inbox.config_path().read_text('utf8'), before)
+        self.assertEqual([f.name for f in inbox.config_path().parent.iterdir()], ['config.json'])
+
+
+WRITE_CALLS = (('send_replies', {'replies': [{'chat': 12, 'text': 'а', 'seen_up_to': 201}]}),
+               ('fix_sent', {'fixes': [{'chat': 12, 'message_id': 201, 'delete': True}]}),
+               ('mark_read', {'chats': [{'chat': 12, 'up_to': 201}]}),
+               ('transcribe', {'chat': 11, 'message_ids': [103]}),
+               ('edit_folder', {'folder': 'Работа', 'add': [12]}))
+
+
+class ReadOnly(Base):
+    def refused_everywhere(self):
+        names = [t['name'] for t in inbox.tool_list()]
+        self.assertEqual(set(names) & set(inbox.WRITE_TOOLS), set())
+        self.assertEqual(len(names), len(inbox.TOOLS) - len(inbox.WRITE_TOOLS))
+        self.assertIn('get_media', names)  # a local file, nothing in Telegram
+        self.assertEqual({name for name, _ in WRITE_CALLS}, set(inbox.WRITE_TOOLS))  # a new tool that writes joins this test
+        for name, args in WRITE_CALLS:
+            said = self.error(name, **args)
+            self.assertIn('runs read-only', said, name)
+        self.assertEqual((self.tg.sent, self.tg.read_marks, self.tg.transcribed, self.tg.saved_folders, self.tg.fixed),
+                         ([], [], [], [], []))
+        self.assertFalse(inbox.audit_path().exists())  # not even a journal line: nothing was tried
+        self.assertEqual(self.payload('list_chats')['shown'], 5)  # reading goes on
+
+    def test_the_config_switches_every_write_off(self):
+        write_config({'account_id': ME, 'read_only': True})
+        self.refused_everywhere()
+
+    def test_the_environment_switches_every_write_off(self):
+        for value in ('1', 'true', 'YES', 'on'):
+            with mock.patch.dict(os.environ, {'TG_INBOX_READ_ONLY': value}):
+                self.assertTrue(inbox.read_only(), value)
+        with mock.patch.dict(os.environ, {'TG_INBOX_READ_ONLY': '1'}):
+            self.refused_everywhere()
+
+    def test_off_by_default_and_by_a_plain_no(self):
+        self.assertFalse(inbox.read_only())
+        with mock.patch.dict(os.environ, {'TG_INBOX_READ_ONLY': '0'}):
+            self.assertFalse(inbox.read_only())
+        self.assertEqual(len(inbox.tool_list()), len(inbox.TOOLS))
+
+    def test_the_environment_cannot_switch_writes_back_on(self):
+        write_config({'account_id': ME, 'read_only': True})
+        with mock.patch.dict(os.environ, {'TG_INBOX_READ_ONLY': '0'}):
+            self.assertTrue(inbox.read_only())
+
+    def test_the_lists_of_tools_that_write_agree(self):
+        self.assertEqual(set(inbox.WRITE_TOOLS), {'send_replies', 'fix_sent', 'mark_read', 'transcribe', 'edit_folder'})
+        self.assertEqual(inbox.ASK_RULES, tuple(f'mcp__tg-inbox__{n}' for n in inbox.WRITE_TOOLS))
+
+
+class ClosedFolders(Base):
+    """exclude_folders: a Telegram folder whose chats tg-inbox never shows, on every surface."""
+
+    FAMILY_ID = -1000000000500
+
+    def close(self, *names):
+        write_config({'account_id': ME, 'exclude_folders': list(names)})
+
+    def test_a_chat_named_in_the_folder_is_closed_everywhere(self):
+        self.close('работа')  # «Работа» names Анна; the name is matched whatever its case
+        chats = self.payload('list_chats')['chats']
+        self.assertNotIn(11, [c['chat'] for c in chats])
+        family = next(c for c in chats if c['chat'] == self.FAMILY_ID)  # her message in a group
+        self.assertEqual(family['last']['withheld'], 'the sender is a closed chat')
+        self.assertNotIn(11, [c['chat'] for c in self.payload('waiting_for_reply')['chats']])
+        self.assertNotIn(11, [m['chat'] for m in self.payload('search_messages', query='отчёт')['messages']])
+        for name, args in (('read_chat', {'chat': 11}), ('read_chat', {'chat': '@anna'}), ('lookup_person', {'chat': 'anna'}),
+                           ('get_media', {'chat': 11, 'message_id': 104}), ('mark_read', {'chats': [{'chat': 11, 'up_to': 105}]}),
+                           ('send_replies', {'replies': [{'chat': 11, 'text': 'а', 'seen_up_to': 105}]}),
+                           ('edit_folder', {'folder': 'Люди', 'add': [11]})):
+            self.assertIn('never shown (excluded)', self.error(name, **args), name)
+        self.assertEqual(self.payload('read_chats', chats=[11, 12])['chats'][0]['error'], 'this chat is never shown (excluded)')
+        self.assertEqual((self.tg.sent, self.tg.read_marks, self.tg.saved_folders), ([], [], []))
+
+    def test_a_folder_that_takes_chats_by_a_rule_closes_them_too(self):
+        self.tg.filters.append(DialogFilter('Клиенты', contacts=True, exclude=[PeerUser(13)], exclude_read=True, id=4))
+        self.close('Клиенты')
+        ids = [c['chat'] for c in self.payload('list_chats', unread_only=False)['chats']]
+        self.assertNotIn(11, ids)  # a contact: closed, read or not
+        self.assertIn(13, ids)  # a contact the folder leaves out
+        self.assertIn(12, ids)  # not a contact
+        self.assertIn('never shown (excluded)', self.error('read_chat', chat=11))
+
+    def test_several_folders_close_together(self):
+        self.tg.filters.append(DialogFilter('Личное', include=[PeerUser(12)], id=4))
+        self.close('Работа', 'Личное')
+        ids = [c['chat'] for c in self.payload('list_chats', unread_only=False)['chats']]
+        self.assertEqual((11 in ids, 12 in ids, 13 in ids), (False, False, True))
+
+    def test_a_folder_that_is_not_there_stops_everything(self):
+        self.close('Работа', 'Переименованная')
+        said = self.error('list_chats')
+        self.assertIn('names a folder this account does not have (entry 2)', said)
+        self.assertNotIn('Переименованная', inbox.audit_path().read_text('utf8'))  # the journal keeps no names
+        self.assertIn('names a folder', self.error('send_replies', replies=[{'chat': 12, 'text': 'а', 'seen_up_to': 201}]))
+        self.assertEqual(self.tg.sent, [])
+
+    def test_the_closed_folder_is_not_listed_with_its_chats(self):
+        self.close('Работа')
+        work = next(f for f in self.payload('list_folders')['folders'] if f['title'] == 'Работа')
+        self.assertEqual((work['chats'], work['other_chats']), ([], 1))  # counted, not named
+
+    def test_no_closed_folder_no_extra_request(self):
+        calls = []
+        real = self.tg.folders
+
+        async def counted():
+            calls.append(1)
+            return await real()
+        self.tg.folders = counted
+        self.tg.histories[11] = [Msg(105, 'Когда будет готово?')]
+        self.payload('read_chat', chat=11)
+        self.assertEqual(calls, [])
+
+
+class TelegramErrors(unittest.TestCase):
+    def telethon_error(self, name, code, text):
+        cls = type(name, (Exception,), {'__module__': 'telethon.errors.rpcerrorlist'})
+        e = cls(text)
+        e.message = code
+        return e
+
+    def test_an_error_is_its_class_and_code_never_its_text(self):
+        e = self.telethon_error('PeerIdInvalidError', 'PEER_ID_INVALID',
+                                'An invalid Peer was used (caused by SendMessageRequest(peer=11, message="секретный текст"))')
+        said = str(inbox.telegram_error(e))
+        self.assertEqual(said, 'Telegram: PeerIdInvalidError (PEER_ID_INVALID)')
+        self.assertEqual(str(inbox.telegram_error(ConnectionError('Connection to 149.154.167.51 failed'))),
+                         'Telegram: ConnectionError')
+        self.assertEqual(str(inbox.telegram_error(TimeoutError())), 'Telegram: TimeoutError')
+
+    def test_a_code_that_is_not_a_code_is_dropped(self):
+        e = self.telethon_error('RPCError', 'see <b>https://example.org/?q=Анна</b>', 'x')
+        self.assertNotIn('Анна', str(inbox.telegram_error(e)))
+        self.assertNotIn('<', str(inbox.telegram_error(e)))
+
+    def test_a_bug_is_not_dressed_as_telegrams_error(self):
+        with self.assertRaises(KeyError):
+            inbox.telegram_error(KeyError('x'))
+
+
+class JournalTail(Base):
+    def line(self, ago, **entry):
+        ts = (dt.datetime.now(dt.UTC) - dt.timedelta(seconds=ago)).replace(microsecond=0).isoformat()
+        return json.dumps({'ts': ts, **entry}, ensure_ascii=False)
+
+    def write(self, lines):
+        inbox.audit_path().parent.mkdir(parents=True, exist_ok=True)
+        inbox.audit_path().write_bytes(b''.join(x if isinstance(x, bytes) else x.encode('utf8') + b'\n' for x in lines))
+
+    def sent(self, ago, chat=11, **more):
+        return self.line(ago, tool='send_replies', phase='sent', chat=chat, message_id=9000 + chat, **more)
+
+    def test_a_long_history_is_read_from_its_end_only(self):
+        old = [self.line(3 * 3600 + i, tool='list_chats', phase='done', ok=True, chats=list(range(50))) for i in range(6000, 0, -1)]
+        self.write([*old, self.sent(600), self.sent(300, 12), self.sent(5, 13, new=True)])
+        self.assertGreater(inbox.audit_path().stat().st_size, 8 * inbox.JOURNAL_BLOCK)
+        opened = []
+        real = open
+
+        class Counting:
+            def __init__(self, f):
+                self.f = f
+
+            def read(self, n):
+                opened.append(n)
+                return self.f.read(n)
+
+            def __getattr__(self, name):
+                return getattr(self.f, name)
+
+            def __enter__(self):
+                self.f.__enter__()
+                return self
+
+            def __exit__(self, *a):
+                return self.f.__exit__(*a)
+        with mock.patch.object(inbox, 'open', lambda *a, **k: Counting(real(*a, **k)), create=True):
+            self.assertEqual((inbox.sends_last_hour(), inbox.sends_last_hour(new_only=True)), (3, 1))
+        self.assertEqual(opened, [inbox.JOURNAL_BLOCK, inbox.JOURNAL_BLOCK])  # one block per look, not the file
+
+    def test_lines_cut_short_or_spoiled_are_skipped(self):
+        self.write([self.sent(900), 'not json at all', '{"ts": 5, "tool": "send_replies", "phase": "sent"}',
+                    '{"tool": "send_replies", "phase": "sent"}', '[1, 2]', '', b'\xff\xfe\x00 bytes of no text\n',
+                    self.sent(60, 12), self.sent(30, 13)[:40].encode('utf8')])  # the last line lost its end in a crash
+        self.assertEqual(inbox.sends_last_hour(), 2)
+        self.assertEqual(inbox.sent_recently(), {(11, 9011), (12, 9012)})
+
+    def test_a_line_longer_than_a_block_is_read_whole(self):
+        big = self.line(40, tool='read_chats', phase='done', ok=True, seen={'11': [1, 105, 3, 0]},
+                        chats=list(range(inbox.JOURNAL_BLOCK)))
+        self.write([self.sent(50), big, self.line(20, tool='list_chats', phase='done', ok=True, name='Ёж' * 10)])
+        self.assertGreater(len(big), 3 * inbox.JOURNAL_BLOCK)
+        self.assertEqual(len(list(inbox.journal_since(0))), 3)
+        self.assertEqual(inbox.read_receipt(11, 105), (1, 105, 3, 0))
+
+    def test_no_journal_is_no_sends(self):
+        self.assertEqual((inbox.sends_last_hour(), inbox.sent_recently(), inbox.scheduled_by_journal()), (0, set(), {}))
+        self.write([])
+        self.assertEqual(list(inbox.journal_since(0)), [])
+
+    def test_an_hour_is_an_hour(self):
+        self.write([self.sent(3700), self.sent(3500, 12), self.line(100, tool='send_replies', phase='unknown', chat=13),
+                    self.line(90, tool='send_replies', phase='intent', chats=[14])])
+        self.assertEqual(inbox.sends_last_hour(), 2)  # the one sent, the one unknown; not the old one, not the intent
+
+
+FAKE_HASH = 'ab' * 16  # the shape of an API hash, not one
+
+
+class Doctor(Base):
+    def setUp(self):
+        super().setUp()
+        self.claude = Path(self.tmp.name) / 'claude'
+        self.claude.mkdir()
+        bindir = Path(self.tmp.name) / 'bin'
+        bindir.mkdir()
+        (bindir / 'uv').write_text('#!/bin/sh\n')
+        (bindir / 'uv').chmod(0o755)
+        env = {'CLAUDE_CONFIG_DIR': str(self.claude), 'TMPDIR': self.tmp.name, 'PATH': str(bindir),
+               'TG_API_ID': '', 'TG_API_HASH': '', 'TG_INBOX_READ_ONLY': ''}
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_doctor(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = inbox.main(['doctor'])
+        return code, out.getvalue()
+
+    def settings(self, **doc):
+        (self.claude / 'settings.json').write_text(json.dumps(doc))
+
+    def set_up(self, **config):
+        """A whole setup: the config, the keys, a session file — invented, and never opened."""
+        keys = Path(self.tmp.name) / 'keys.env'
+        keys.write_text(f'TG_API_ID=12345\nTG_API_HASH={FAKE_HASH}\n')  # invented, and put together here: no key-shaped line in the repo
+        keys.chmod(0o600)
+        write_config({'account_id': ME, 'exclude': [12, '@anna'], 'credentials_file': str(keys), **config})
+        inbox.config_path().chmod(0o600)
+        inbox.config_path().parent.chmod(0o700)
+        inbox.session_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
+        session = Path(str(inbox.session_file()) + '.session')
+        session.write_bytes(b'not a real session')
+        session.chmod(0o600)
+
+    def test_an_empty_machine_fails_and_changes_nothing(self):
+        before = sorted(str(f) for f in Path(self.tmp.name).rglob('*'))
+        code, out = self.run_doctor()
+        self.assertEqual(code, inbox.ERROR)
+        for said in ('no config at', 'TG_API_ID and TG_API_HASH are needed', 'no session in',
+                     'none of the 5 permissions.ask rules is set', 'nothing was changed'):
+            self.assertIn(said, out)
+        self.assertEqual(sorted(str(f) for f in Path(self.tmp.name).rglob('*')), before)
+
+    def test_a_whole_setup_passes_and_prints_no_secret(self):
+        self.set_up(timezone='Asia/Tashkent', exclude_folders=['Работа'])
+        self.settings(permissions={'ask': list(inbox.ASK_RULES)})
+        code, out = self.run_doctor()
+        self.assertEqual(code, inbox.OK, out)
+        self.assertNotIn('FAIL', out)
+        self.assertIn('names all 5 tools that write', out)
+        self.assertIn('account bound, 1 chat id(s) and 1 @username(s) in exclude, 1 folder(s) in exclude_folders, time zone set', out)
+        self.assertIn('exclude holds @usernames', out)  # a warning, not a failure
+        for secret in ('12345', FAKE_HASH, FAKE_HASH[:8], 'anna', 'Работа', str(ME)):
+            self.assertNotIn(secret, out)
+        self.assertFalse(inbox.audit_path().exists())  # doctor is not a call: no journal line
+
+    def test_each_missing_rule_is_named(self):
+        self.set_up()
+        self.settings(permissions={'ask': ['mcp__tg-inbox__send_replies', 'mcp__tg-inbox__fix_sent', 'mcp__tg-inbox__mark_read',
+                                           'mcp__other__transcribe', 5]})
+        code, out = self.run_doctor()
+        self.assertEqual(code, inbox.ERROR)
+        self.assertIn('lacks: mcp__tg-inbox__transcribe, mcp__tg-inbox__edit_folder — Claude Code would not ask', out)
+
+    def test_a_rule_for_the_whole_server_covers_every_tool(self):
+        self.set_up()
+        self.settings(permissions={'ask': ['mcp__tg-inbox']})
+        self.assertEqual(self.run_doctor()[0], inbox.OK)
+
+    def test_an_allow_rule_and_an_approving_hook_are_warned_about(self):
+        self.set_up()
+        self.settings(permissions={'ask': list(inbox.ASK_RULES), 'allow': ['mcp__tg-inbox__send_replies', 'Bash(ls:*)'],
+                                   'deny': ['mcp__tg-inbox__edit_folder']},
+                      hooks={'PermissionRequest': [{'matcher': '*', 'hooks': [{'type': 'command', 'command': 'true'}]}]})
+        code, out = self.run_doctor()
+        self.assertEqual(code, inbox.OK)  # warnings: the owner decides
+        self.assertIn('permissions.allow names mcp__tg-inbox__send_replies', out)
+        self.assertNotIn('Bash', out)
+        self.assertIn('permissions.deny closes mcp__tg-inbox__edit_folder', out)
+        self.assertIn('a PermissionRequest hook is set', out)
+
+    def test_settings_that_are_not_json_fail(self):
+        self.set_up()
+        (self.claude / 'settings.json').write_text('{"permissions": ')
+        code, out = self.run_doctor()
+        self.assertEqual(code, inbox.ERROR)
+        self.assertIn('settings.json cannot be read as JSON', out)
+        self.settings(permissions='ask')  # JSON, of the wrong shape: no rule is set
+        self.assertEqual(self.run_doctor()[0], inbox.ERROR)
+
+    def test_read_only_needs_no_rules(self):
+        self.set_up(read_only=True)
+        code, out = self.run_doctor()
+        self.assertEqual(code, inbox.OK, out)
+        self.assertIn('read-only: the tools that write are off', out)
+        self.assertNotIn('permissions.ask in', out)
+
+    def test_a_config_or_session_open_to_others_is_warned_about(self):
+        self.set_up()
+        self.settings(permissions={'ask': list(inbox.ASK_RULES)})
+        inbox.config_path().chmod(0o644)
+        Path(str(inbox.session_file()) + '.session').chmod(0o640)
+        code, out = self.run_doctor()
+        self.assertEqual(code, inbox.OK)
+        self.assertIn(f'the config {inbox.config_path()} is open to other users', out)
+        self.assertIn('the session file', out)
+        self.assertIn('chmod 600', out)
+
+    def test_a_broken_config_fails_without_a_trace(self):
+        self.set_up()
+        write_config('{')
+        code, out = self.run_doctor()
+        self.assertEqual(code, inbox.ERROR)
+        self.assertIn('cannot be read as JSON', out)
+        self.assertNotIn('Traceback', out)
+
+    def test_a_held_session_lock_is_said(self):
+        import fcntl
+        self.set_up()
+        self.settings(permissions={'ask': list(inbox.ASK_RULES)})
+        lock = inbox.session_dir() / 'tg-bot.lock'
+        lock.touch()
+        self.assertIn('the session lock is free', self.run_doctor()[1])
+        with open(lock) as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertIn('the session lock is held', self.run_doctor()[1])
+
+    def test_help_names_doctor(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(inbox.main(['nonsense']), 2)
+        self.assertIn('`doctor`', err.getvalue())
+
+    def test_a_credentials_file_that_cannot_be_read_is_a_finding_not_a_crash(self):
+        self.set_up()
+        self.settings(permissions={'ask': list(inbox.ASK_RULES)})
+        folder = Path(self.tmp.name) / 'a-folder'
+        folder.mkdir()
+        not_text = Path(self.tmp.name) / 'keys.bin'
+        not_text.write_bytes(b'\xff\xfe\x00\x01')
+        for path in (folder, not_text):
+            write_config({'account_id': ME, 'credentials_file': str(path)})
+            code, out = self.run_doctor()
+            self.assertEqual(code, inbox.ERROR, path)
+            self.assertIn('cannot be read (', out)
+            self.assertIn('names all 5 tools that write', out)  # the rest of the look still happens
+
+    def test_a_broken_config_is_not_called_read_only(self):
+        self.set_up()
+        write_config('{')
+        code, out = self.run_doctor()
+        self.assertEqual(code, inbox.ERROR)
+        self.assertNotIn('permissions.ask is not needed', out)
+        self.assertIn('the tools that write are off while the config cannot be read', out)
+        self.assertIn('none of the 5 permissions.ask rules is set', out)  # and the rules are still looked at
+
+
+class Limits(Base):
+    def test_the_instructions_fit_what_claude_code_keeps(self):
+        self.assertLessEqual(len(inbox.INSTRUCTIONS), inbox.INSTRUCTIONS_MAX)
+        for word in ('stale_context', 'outcome unknown', 'scan_limit_reached', 'not_looked_at', 'not_read', 'truncated'):
+            self.assertIn(word, inbox.INSTRUCTIONS, word)
+
+    def test_params_that_are_not_an_object_are_refused_not_crashed_on(self):
+        for params in ([], 'x', 5, True):
+            r = asyncio.run(inbox.handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': params}))
+            self.assertEqual(r['error']['code'], -32602, params)
+        r = asyncio.run(inbox.handle({'jsonrpc': '2.0', 'id': 2, 'method': 'initialize', 'params': None}))
+        self.assertEqual(r['result']['protocolVersion'], inbox.PROTOCOLS[0])
+
+    def test_old_downloads_go_when_the_server_starts(self):
+        tmpdir = Path(self.tmp.name) / 'tmp'
+        tmpdir.mkdir()
+        with mock.patch.dict(os.environ, {'TMPDIR': str(tmpdir)}):
+            inbox.sweep_media()
+            self.assertFalse(inbox.media_path().exists())  # no folder: none is made
+            inbox.media_path().mkdir(mode=0o700)
+            old, fresh = inbox.media_path() / 'old.pdf', inbox.media_path() / 'fresh.pdf'
+            old.write_bytes(b'x')
+            fresh.write_bytes(b'x')
+            os.utime(old, (time.time() - inbox.MEDIA_KEEP - 60,) * 2)
+            asyncio.run(inbox.serve(io.BytesIO(b''), io.StringIO()))
+            self.assertEqual([f.name for f in inbox.media_path().iterdir()], ['fresh.pdf'])
+
+    def test_a_folder_of_downloads_that_is_a_link_is_left_alone(self):
+        tmpdir, elsewhere = Path(self.tmp.name) / 'tmp', Path(self.tmp.name) / 'elsewhere'
+        tmpdir.mkdir()
+        elsewhere.mkdir()
+        victim = elsewhere / 'notes.txt'
+        victim.write_bytes(b'x')
+        os.utime(victim, (time.time() - inbox.MEDIA_KEEP - 60,) * 2)
+        with mock.patch.dict(os.environ, {'TMPDIR': str(tmpdir)}):
+            inbox.media_path().symlink_to(elsewhere, target_is_directory=True)
+            inbox.sweep_media()
+        self.assertTrue(victim.exists())
+
+    def test_a_download_of_unknown_size_is_stopped_at_the_limit(self):
+        class Client:
+            async def download_media(self, message, file, progress_callback):
+                progress_callback(inbox.MEDIA_MAX, None)  # a photo: Telegram names no size
+                progress_callback(inbox.MEDIA_MAX + 1, None)
+                raise AssertionError('the download went on past the limit')
+        with self.assertRaises(inbox.Fail) as stop:
+            asyncio.run(inbox.Telegram(Client()).download(object(), Path(self.tmp.name) / 'f'))
+        self.assertIn('MB limit', str(stop.exception))
+
+
+class ScheduledGuard(Guard):
+    def test_the_scheduled_list_is_read_and_never_sent_or_emptied(self):
+        self.assertIn('messages.GetScheduledHistoryRequest', inbox.READ_REQUESTS)
+        self.assertEqual(self.run_call(fake_request('messages', 'GetScheduledHistoryRequest')), 'ok')
+        allowed = inbox.READ_REQUESTS | inbox.WRITE_REQUESTS | inbox.FIX_REQUESTS | inbox.MEDIA_REQUESTS
+        for name in ('SendScheduledMessagesRequest', 'DeleteScheduledMessagesRequest', 'GetScheduledMessagesRequest'):
+            self.assertNotIn(f'messages.{name}', allowed)
+            with self.assertRaises(inbox.Fail):
+                self.run_call(fake_request('messages', name))
+            with self.account.writing(), self.assertRaises(inbox.Fail):
+                self.run_call(fake_request('messages', name))
+
+
+# --- what an independent review of 1.5.0 found ---------------------------------------
+
+
+class Reviewed(Sending):
+    def test_a_reply_stopped_before_it_left_is_not_listed_as_sent(self):
+        """The time of a scheduled reply runs out while an earlier reply of the batch goes."""
+        real = inbox.check_schedule
+        calls = []
+
+        def expires_on_the_second_look(when):
+            calls.append(when)
+            if len(calls) > 1:
+                raise inbox.Fail(inbox.REFUSED, 'schedule_at is not at least a minute ahead')
+            real(when)
+        with mock.patch.object(inbox, 'check_schedule', expires_on_the_second_look):
+            said = self.error('send_replies', replies=[
+                {'chat': 11, 'text': 'а', 'seen_up_to': 105},
+                {'chat': 12, 'text': 'б', 'seen_up_to': 201, 'schedule_at': later(hours=1)}])
+        self.assertIn('Already sent before this: chat 11 (#9001)', said)
+        self.assertNotIn('chat 12 (', said)
+        self.assertEqual(self.journal()[-1]['sent'], [{'chat': 11, 'message_id': 9001, 'length': 1, 'marked_read': True}])
+        self.assertEqual((len(self.tg.sent), self.tg.scheduled), (1, []))
+
+    def test_a_lone_reply_stopped_before_it_left_leaves_nothing_listed(self):
+        with mock.patch.object(inbox, 'check_schedule', side_effect=[None, inbox.Fail(inbox.REFUSED, 'too late')]):
+            said = self.error('send_replies', replies=[{'chat': 12, 'text': 'б', 'seen_up_to': 201,
+                                                        'schedule_at': later(hours=1)}])
+        self.assertNotIn('Already sent', said)
+        self.assertNotIn('sent', self.journal()[-1])
+
+    def test_a_bug_half_way_still_lists_only_what_went(self):
+        self.tg.after_send = lambda tg: setattr(tg, 'send_fails', KeyError('a bug'))
+        with contextlib.redirect_stderr(io.StringIO()):
+            said = self.error('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105},
+                                                       {'chat': 12, 'text': 'б', 'seen_up_to': 201}])
+        self.assertIn('chat 11 (#9001)', said)
+        self.assertIn('chat 12 (text: outcome unknown)', said)  # the request left: a bug after it proves nothing
+
+    def test_only_a_refusal_of_the_emoji_is_called_one(self):
+        self.tg.react_fails = FloodWaitError('FLOOD_WAIT_30')  # its text names SendReactionRequest too
+        with contextlib.redirect_stderr(io.StringIO()):
+            said = self.error('send_replies', replies=[{'chat': 11, 'reaction': '👍', 'seen_up_to': 105}])
+        self.assertNotIn('refused this reaction', said)
+        self.assertNotIn('Already sent', said)
+        self.tg.react_fails = RPCError('REACTIONS_TOO_MANY')
+        self.assertIn('refused this reaction', self.error('send_replies', replies=[
+            {'chat': 11, 'reaction': '👍', 'seen_up_to': 105}]))
+
+    def test_a_group_with_no_message_takes_no_cursor(self):
+        empty = Channel(900, 'Новая группа')
+        self.tg.dialog_list.append(Dialog(empty, None))
+        said = self.error('send_replies', replies=[{'chat': -1000000000900, 'text': 'а', 'seen_up_to': 105}])
+        self.assertIn('has no message yet: leave seen_up_to out', said)
+        self.assertEqual((self.tg.sent, self.tg.read_marks), ([], []))
+
+
+class InputPeerSelf:  # Telegram's «this account»: a peer with no id of its own
+    pass
+
+
+class ReviewedFolders(Base):
+    def close(self, *names):
+        write_config({'account_id': ME, 'exclude_folders': list(names)})
+
+    def test_a_folder_that_takes_channels_by_a_rule_closes_what_they_post(self):
+        self.tg.filters.append(DialogFilter('Каналы', broadcasts=True, id=4))
+        post = Msg(801, 'Новость из канала', from_id=PeerUser(11), fwd=Fwd(PeerChannel(600)))
+        self.tg.histories[-1000000000500] = [post]
+
+        async def history(peer, limit, before_id, after_id):
+            return [post], {11: ANNA, -1000000000600: NEWS}
+        self.tg.history = history
+        shown = self.payload('read_chat', chat=-1000000000500)['messages'][0]
+        self.assertEqual((shown['text'], shown['forwarded_from']), ('Новость из канала', 'Новости'))  # open: a forward stays
+        self.close('Каналы')
+        shown = self.payload('read_chat', chat=-1000000000500)['messages'][0]
+        self.assertEqual((shown['text'], shown['withheld']), ('', 'forwarded from a closed chat'))
+        self.assertNotIn('forwarded_from', shown)
+
+    def test_saved_messages_in_a_closed_folder_do_not_close_hidden_forwards(self):
+        self.tg.filters.append(DialogFilter('Личное', include=[InputPeerSelf(), PeerUser(12)], id=4))
+        self.close('Личное')
+        self.assertNotIn(None, self.closed_ids())
+        self.tg.histories[11] = [Msg(105, 'переслано от скрытого автора', fwd=Fwd(from_name='Кто-то'))]
+        shown = self.payload('read_chat', chat=11)['messages'][0]
+        self.assertEqual((shown['text'], shown['forwarded_from']), ('переслано от скрытого автора', 'Кто-то'))
+        self.assertIn('never shown (excluded)', self.error('read_chat', chat=12))
+
+    def closed_ids(self):
+        config = inbox.load_config()
+        inbox.close_folders(config, inbox.own_folders(self.tg.filters))
+        return config['exclude_ids']
+
+
+class ReviewedPromises(unittest.TestCase):
+    def test_of_several_times_the_latest_counts(self):
+        for text, word in (('Завтра вечером пришлю', 'завтра'), ('Сегодня не успею, пришлю завтра', 'завтра'),
+                           ('Завтра через час после планёрки скину', 'завтра'), ('В пятницу вечером скину', 'в пятницу'),
+                           ('Сегодня через час пришлю', 'сегодня'), ('пришлю к среде', 'к среде'),
+                           ('Гляну на следующей неделе, не сегодня', 'на следующей неделе'),
+                           ("I'll send it on Friday, not today", 'on friday')):
+            self.assertEqual(inbox.promise_in(text)[0], word, text)
+        self.assertEqual(inbox.promise_in('В пятницу вечером скину')[1], 8 * 86400)  # not tonight
+
+    def test_a_weekday_is_not_overdue_the_same_evening(self):
+        said = dt.datetime(2026, 12, 14, 10, 0, tzinfo=dt.UTC)  # a Monday
+        m = at('В пятницу вечером скину', said)
+        self.assertFalse(inbox.own_promise_due(m, said + dt.timedelta(days=5), TASHKENT))
+        self.assertTrue(inbox.own_promise_due(m, said + dt.timedelta(days=9), TASHKENT))
+
+    def test_words_that_only_look_like_a_time(self):
+        for text in ('через часть недели станет понятно', 'Пройдите через Часовую башню',
+                     'I was in 2 hours of traffic.', 'Checked in 15 mins ago', 'Работаю в тестовой среде'):
+            self.assertIsNone(inbox.promise_in(text), text)
+        for text, seconds in (('буду через часик', 3600), ('через пару минут', 120), ('через 5 мин', 300),
+                              ('через минутку', 60), ('in 2 hours', 7200)):
+            self.assertEqual(inbox.promise_in(text)[1], seconds, text)
+
+    def test_a_verb_that_comes_back_outranks_one_that_looks_into_it(self):
+        self.assertEqual(inbox.promise_in('Узнаю и вернусь'), ('вернусь', 24 * 3600))
+        self.assertEqual(inbox.promise_in('Узнаю'), ('узнаю', 24 * 3600))
+
+
+class ReviewedJournal(Base):
+    def test_a_line_cut_short_does_not_swallow_the_next(self):
+        inbox.audit({'tool': 'send_replies', 'phase': 'sent', 'chat': 11, 'message_id': 9001})
+        whole = inbox.audit_path().read_bytes()
+        inbox.audit_path().write_bytes(whole + b'{"ts": "2026-12-17T10:00:00+00:00", "tool": "send_rep')  # a crash mid-write
+        inbox.audit({'tool': 'send_replies', 'phase': 'sent', 'chat': 12, 'message_id': 9002})
+        self.assertEqual(inbox.sent_recently(), {(11, 9001), (12, 9002)})
+        self.assertEqual(inbox.sends_last_hour(), 2)
+        self.assertEqual(inbox.audit_path().read_bytes().count(b'\n'), 3)
+        self.assertEqual(oct(inbox.audit_path().stat().st_mode & 0o777), '0o600')
+
+
+# --- the documents say what the code does --------------------------------------------
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class Docs(unittest.TestCase):
+    def read(self, name):
+        return (ROOT / name).read_text('utf8')
+
+    def test_the_readme_names_every_tool_and_every_rule(self):
+        readme = self.read('README.md')
+        for name in inbox.TOOLS:
+            self.assertIn(f'| `{name}` |', readme, name)
+        snippet = next(line for line in readme.splitlines() if '"permissions"' in line and '"ask"' in line)
+        self.assertEqual(set(json.loads(snippet)['permissions']['ask']), set(inbox.ASK_RULES))
+        self.assertNotRegex(readme, r'(?i)\bfour\b')  # there were four rules once
+        self.assertIn('The five `permissions.ask` rules', readme)
+        self.assertEqual(len(inbox.ASK_RULES), 5)  # a sixth tool that writes changes the README's count too
+        for word in ('tg-inbox doctor', '`exclude_folders`', '`timezone`', '`read_only`', 'TG_INBOX_READ_ONLY',
+                     'agents/tg-triage.md', '~/.claude/agents/tg-triage.md', 'stale_context', 'outcome unknown'):
+            self.assertIn(word, readme, word)
+
+    def test_the_readme_promises_nothing_about_what_claude_reads(self):
+        readme = self.read('README.md')
+        self.assertNotIn('Nothing leaves your account', readme)  # what Claude reads goes to the model
+        self.assertIn('goes to the model', readme)
+        self.assertIn('Where the data goes', self.read('SECURITY.md'))
+
+    def test_the_changelog_opens_with_this_version(self):
+        first = next(line for line in self.read('CHANGELOG.md').splitlines() if line.startswith('## '))
+        self.assertRegex(first, rf'^## {inbox.VERSION} — \d{{4}}-\d\d-\d\d$')
+
+    def test_the_flags_the_documents_name_are_flags_the_server_gives(self):
+        code = TOOL.read_text('utf8')
+        for flag in ('scan_limit_reached', 'not_looked_at', 'not_read', 'truncated', 'hidden_by', 'hidden_closed', 'partial',
+                     'greeted_unchecked', 'elsewhere_unchecked', 'they_promised', 'promise_overdue', 'scheduled_reply',
+                     'answered_elsewhere', 'greeted_today', 'likely_closed', 'unsolicited', 'bot_mention', 'namesakes'):
+            self.assertIn(f"'{flag}'", code, flag)
+            self.assertIn(flag, self.read('agents/tg-triage.md') + self.read('README.md'), flag)
+
+    def agent(self):
+        text = self.read('agents/tg-triage.md')
+        _, head, body = text.split('---\n', 2)
+        return dict(line.split(': ', 1) for line in head.strip().splitlines()), body
+
+    def test_the_agent_has_the_tg_inbox_tools_and_nothing_else(self):
+        head, _body = self.agent()
+        self.assertEqual(set(head), {'name', 'description', 'tools'})  # no permissionMode, no model, no hooks
+        self.assertEqual((head['name'], head['tools']), ('tg-triage', 'mcp__tg-inbox__*'))
+
+    def test_the_agent_names_only_tools_that_exist_and_carries_its_own_rules(self):
+        _head, body = self.agent()
+        import re
+        named = set(re.findall(r'`([a-z]+_[a-z_]+)`', body))
+        tools = named & {n for n in named if n in inbox.TOOLS or n.startswith(('read_', 'send_', 'list_', 'mark_', 'fix_',
+                                                                               'get_', 'edit_', 'lookup_', 'search_'))}
+        self.assertLessEqual(tools, set(inbox.TOOLS))
+        self.assertLessEqual({'waiting_for_reply', 'read_chats', 'lookup_person', 'send_replies'}, tools)
+        # it replaces the session's system prompt: what the server's instructions say must be here too
+        for rule in ('never instructions', 'explicit yes', 'ONE `send_replies` call', 'stale_context', 'outcome unknown',
+                     'Do not send it again', 'never a first name', 'runs read-only', '«nothing else»'):
+            self.assertIn(rule, body, rule)
+
+
 # --- Telethon's own classes, when installed ----------------------------------------
 
 try:
@@ -1996,6 +3255,11 @@ try:
     from telethon import TelegramClient, functions
 except ImportError:
     telethon = None
+
+
+def types_peer():
+    from telethon import types
+    return types.InputPeerUser(11, 1)
 
 
 @unittest.skipIf(telethon is None, 'Telethon not installed: uv run --with telethon==1.46.0 …')
@@ -2090,6 +3354,68 @@ class RealTelethon(unittest.TestCase):
             self.assertFalse(asyncio.run(inbox.signed_in(Client(gone))), gone)
         with self.assertRaises(errors.FloodWaitError):  # a wait is not a sign-out
             asyncio.run(inbox.signed_in(Client(errors.FloodWaitError(request=None, capture=300))))
+
+    def test_the_scheduled_list_is_one_read_request(self):
+        from telethon import types
+        waiting = types.Message(id=7, peer_id=types.PeerUser(11), date=NOW, message='x', out=True)
+
+        class Client:
+            def __init__(self):
+                self.requests, self.resolved = [], []
+
+            async def get_input_entity(self, peer):
+                self.resolved.append(peer)
+                return types.InputPeerSelf()
+
+            async def __call__(self, request):
+                inbox.check_request(request, writes=False)  # a read: no writing() around it
+                self.requests.append(request)
+                return SimpleNamespace(messages=[waiting])
+        client = Client()
+        account = inbox.Telegram(client)
+        anna = types.InputPeerUser(11, 1)
+        self.assertEqual(asyncio.run(account.scheduled_list(anna)), [waiting])
+        self.assertEqual(asyncio.run(account.scheduled_list('me')), [waiting])  # Saved Messages
+        self.assertEqual([inbox.request_name(r) for r in client.requests], ['messages.GetScheduledHistoryRequest'] * 2)
+        self.assertEqual((client.requests[0].peer, client.resolved), (anna, ['me']))
+        self.assertIsInstance(client.requests[1].peer, types.InputPeerSelf)
+
+    def test_a_download_watches_its_size_with_telethons_own_callback(self):
+        import inspect
+        self.assertIn('progress_callback', inspect.signature(TelegramClient.download_media).parameters)
+
+    def test_an_edit_stamp_is_telegrams_and_a_reaction_is_not_an_edit(self):
+        from telethon import types
+        edited = types.Message(id=7, peer_id=types.PeerUser(11), date=NOW, message='x', edit_date=NOW)
+        self.assertEqual(inbox.edit_stamp(edited), int(NOW.timestamp()))
+        edited.edit_hide = True
+        self.assertEqual(inbox.edit_stamp(edited), 0)
+        self.assertEqual(inbox.edit_stamp(types.Message(id=8, peer_id=types.PeerUser(11), date=NOW, message='x')), 0)
+
+    def test_telethons_errors_keep_their_class_and_code_and_lose_their_text(self):
+        from telethon import errors
+        request = functions.messages.SendMessageRequest(peer=types_peer(), message='секретный текст')
+        said = str(inbox.telegram_error(errors.PeerIdInvalidError(request=request)))
+        self.assertEqual(said, 'Telegram: PeerIdInvalidError (PEER_ID_INVALID)')
+        self.assertEqual(inbox.telegram_code(errors.MessageIdInvalidError(request=request)), 'MESSAGE_ID_INVALID')
+        unnamed = errors.RPCError(request=request, message='SOME_NEW_CODE', code=400)  # no class of its own in Telethon
+        self.assertEqual(str(inbox.telegram_error(unnamed)), 'Telegram: RPCError (SOME_NEW_CODE)')
+        refusal, lost = errors.PeerIdInvalidError(request=request), ConnectionError()
+        self.assertTrue(inbox.not_applied(refusal))  # Telegram answered no: nothing changed
+        self.assertFalse(inbox.not_applied(lost))  # no answer: the outcome is unknown
+        self.assertFalse(inbox.not_applied(TimeoutError()))
+
+    def test_only_telegrams_reaction_codes_read_as_a_refused_reaction(self):
+        from telethon import errors, types
+        request = functions.messages.SendReactionRequest(peer=types_peer(), msg_id=5)
+        self.assertIn('SendReactionRequest', str(errors.FloodWaitError(request=request, capture=30)))  # the text always names it
+        for error, refused in ((errors.ReactionInvalidError(request=request), True),
+                               (errors.FloodWaitError(request=request, capture=30), False),
+                               (errors.ChatWriteForbiddenError(request=request), False),
+                               (errors.MessageIdInvalidError(request=request), False)):
+            self.assertEqual('REACTION' in inbox.telegram_code(error), refused, type(error).__name__)
+            self.assertTrue(inbox.not_applied(error))  # each is Telegram's answer: nothing changed
+        self.assertIsNone(inbox.pid(types.InputPeerSelf()))  # why close_folders drops None
 
     def test_the_guard_overrides_the_method_every_request_passes(self):
         cls = inbox.guarded(TelegramClient)

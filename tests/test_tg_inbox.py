@@ -19,6 +19,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -242,6 +243,7 @@ class FakeTelegram:
         self.downloads, self.media_mode = [], False
         self.download_fails = self.download_gives_nothing = False
         self.scheduled, self.saved_folders, self.save_fails = [], [], None
+        self.fixable, self.fixed, self.fix_fails = None, [], {}
 
     @contextlib.contextmanager
     def writing(self):
@@ -250,6 +252,26 @@ class FakeTelegram:
             yield
         finally:
             self.writes = False
+
+    @contextlib.contextmanager
+    def fixing(self, msg_id):
+        self.fixable = msg_id
+        try:
+            yield
+        finally:
+            self.fixable = None
+
+    async def _fix(self, peer, msg_id, text):
+        assert self.fixable == msg_id, 'only inside fixing() of this very message'
+        if msg_id in self.fix_fails:
+            raise self.fix_fails[msg_id]
+        self.fixed.append((peer, msg_id, text))
+
+    async def edit(self, peer, msg_id, text):
+        await self._fix(peer, msg_id, text)
+
+    async def unsend(self, peer, msg_id):
+        await self._fix(peer, msg_id, None)
 
     async def me_id(self):
         return self.me
@@ -516,6 +538,20 @@ class Guard(unittest.TestCase):
     def run_call(self, request):
         return asyncio.run(self.client._call(None, request))
 
+    def test_a_fix_passes_only_for_its_own_message(self):
+        for name in inbox.FIX_REQUESTS:
+            request = fake_request(*name.split('.'))
+            request.id = 5 if 'Edit' in name else [5]
+            with self.assertRaises(inbox.Fail):
+                self.run_call(request)
+            with self.account.writing(), self.assertRaises(inbox.Fail):  # sending does not allow it
+                self.run_call(request)
+            with self.account.fixing(5):
+                self.assertEqual(self.run_call(request), 'ok')
+                request.id = 6 if 'Edit' in name else [5, 6]
+                with self.assertRaises(inbox.Fail):
+                    self.run_call(request)
+
     def test_reads_pass(self):
         for name in inbox.READ_REQUESTS:
             module, cls = name.split('.')
@@ -664,6 +700,117 @@ class ReadChat(Base):
             self.assertIn('never shown', self.error('read_chat', chat=chat), chat)
         self.assertIn('archive', self.error('read_chat', chat=15))
         self.assertIn('unknown chat', self.error('read_chat', chat=4242))
+
+
+class RPCError(Exception):
+    """Telegram's refusal as Telethon raises it: with its code in .message."""
+
+    def __init__(self, message):
+        super().__init__(message)
+        self.message = message
+
+
+class FloodWaitError(RPCError):
+    seconds = 30
+
+
+class ReadChats(Base):
+    def test_several_chats_one_call(self):
+        p = self.payload('read_chats', chats=[11, 12, 11])
+        self.assertEqual([c['chat'] for c in p['chats']], [11, 12])  # a chat named twice is read once
+        one = self.payload('read_chat', chat=12, limit=15)
+        self.assertEqual(p['chats'][1], one)
+        self.assertNotIn('not_read', p)
+        self.assertEqual(self.tg.read_marks, [])
+
+    def test_one_bad_chat_does_not_spoil_the_rest(self):
+        p = self.payload('read_chats', chats=[777000, 424242, 12])
+        self.assertIn('never shown', p['chats'][0]['error'])
+        self.assertNotIn('messages', p['chats'][0])
+        self.assertIn('unknown chat', p['chats'][1]['error'])
+        self.assertIn('messages', p['chats'][2])
+
+    def test_telegrams_refusal_is_one_chats_a_flood_wait_is_the_calls(self):
+        real = self.tg.history
+        errors = {11: RPCError('CHANNEL_PRIVATE')}
+
+        async def history(peer, *a):
+            if peer in errors:
+                raise errors[peer]
+            return await real(peer, *a)
+        self.tg.history = history
+        p = self.payload('read_chats', chats=[11, 12])
+        self.assertEqual(p['chats'][0], {'chat': 11, 'error': 'CHANNEL_PRIVATE'})
+        self.assertIn('messages', p['chats'][1])
+        errors[11] = FloodWaitError('FLOOD_WAIT_30')
+        self.error('read_chats', chats=[12, 11])
+
+    def test_a_full_answer_names_what_is_left(self):
+        with mock.patch.object(inbox, 'BATCH_CHARS', 10):
+            p = self.payload('read_chats', chats=[12, 11])
+        self.assertEqual([c['chat'] for c in p['chats']], [12])  # the first one always comes
+        self.assertEqual(p['not_read'], [11])
+
+    def test_arguments(self):
+        for bad in ([], list(range(1, inbox.BATCH_CHATS + 2)), 11, [True]):
+            self.error('read_chats', chats=bad)
+        self.error('read_chats', chats=[11], limit=inbox.BATCH_HISTORY + 1)
+
+
+class FixSent(Base):
+    def setUp(self):
+        super().setUp()
+        self.ours(11, 900)
+        self.ours(12, 901)
+        self.tg.messages.update({(11, 900): Msg(900, 'Превет', out=True), (12, 901): Msg(901, 'Не туда', out=True)})
+
+    def ours(self, chat, msg_id, **more):
+        inbox.audit({'tool': 'send_replies', 'phase': 'sent', 'chat': chat, 'message_id': msg_id, **more})
+
+    def test_edits_and_takes_back(self):
+        p = self.payload('fix_sent', fixes=[{'chat': 11, 'message_id': 900, 'text': 'Привет'},
+                                            {'chat': 12, 'message_id': 901, 'unsend': True}])
+        self.assertEqual(self.tg.fixed, [(11, 900, 'Привет'), (12, 901, None)])
+        self.assertEqual([f['done'] for f in p['fixed']], ['edited', 'unsent'])
+        lines = [e for e in self.journal() if e['tool'] == 'fix_sent']
+        self.assertEqual([e['phase'] for e in lines], ['start', 'edited', 'unsent', 'done'])
+        self.assertNotIn('Привет', json.dumps(lines, ensure_ascii=False))
+
+    def test_only_what_tg_inbox_sent(self):
+        self.tg.messages[11, 800] = Msg(800, 'Написал сам', out=True)
+        for fix in ({'chat': 11, 'message_id': 800}, {'chat': 12, 'message_id': 900}):  # another chat's id too
+            self.assertIn('not one tg-inbox sent', self.error('fix_sent', fixes=[
+                {'chat': 11, 'message_id': 900, 'unsend': True}, {**fix, 'unsend': True}]))
+        self.assertEqual(self.tg.fixed, [])  # all are checked before any is touched
+
+    def test_a_scheduled_id_is_not_a_message_id(self):
+        self.ours(11, 902, scheduled=True)
+        self.tg.messages[11, 902] = Msg(902, 'другое', out=True)
+        self.assertIn('not one tg-inbox sent', self.error('fix_sent', fixes=[{'chat': 11, 'message_id': 902, 'unsend': True}]))
+
+    def test_old_gone_or_not_the_owners(self):
+        self.assertEqual(inbox.sent_recently(now=time.time() + inbox.FIX_HOURS * 3600 + 60), set())
+        self.tg.messages[11, 900].out = False
+        self.assertIn('not the owner', self.error('fix_sent', fixes=[{'chat': 11, 'message_id': 900, 'text': 'а'}]))
+        del self.tg.messages[11, 900]
+        self.assertIn('any more', self.error('fix_sent', fixes=[{'chat': 11, 'message_id': 900, 'text': 'а'}]))
+
+    def test_a_refusal_is_one_messages_a_flood_wait_stops_and_says_what_is_done(self):
+        fixes = [{'chat': 11, 'message_id': 900, 'text': 'Привет'}, {'chat': 12, 'message_id': 901, 'unsend': True}]
+        self.tg.fix_fails[900] = RPCError('MESSAGE_NOT_MODIFIED')
+        p = self.payload('fix_sent', fixes=fixes)
+        self.assertEqual([f.get('error') or f['done'] for f in p['fixed']], ['MESSAGE_NOT_MODIFIED', 'unsent'])
+        self.tg.fix_fails = {901: FloodWaitError('FLOOD_WAIT_30')}
+        text = self.error('fix_sent', fixes=fixes)
+        self.assertIn('wait 30 s', text)
+        self.assertIn('Already done: chat 11 #900 edited', text)
+
+    def test_arguments(self):
+        one = {'chat': 11, 'message_id': 900}
+        for bad in ([], [one], [{**one, 'text': 'а', 'unsend': True}], [{**one, 'unsend': False}], [{**one, 'text': ''}],
+                    [{**one, 'unsend': True, 'x': 1}], [{**one, 'unsend': True}] * 2):
+            self.error('fix_sent', fixes=bad)
+        self.assertEqual(self.tg.fixed, [])
 
 
 class Transcribe(Base):
@@ -1106,7 +1253,7 @@ class Folders(Base):
 
     def test_the_server_asks_for_the_owners_yes(self):
         tool = next(x for x in inbox.tool_list() if x['name'] == 'edit_folder')
-        self.assertIn('«да»', tool['description'])
+        self.assertIn('after the owner\'s yes', tool['description'])
         self.assertIn('Never deletes', tool['description'])
         self.assertIn('edit_folder', inbox.INSTRUCTIONS)
 
@@ -1549,11 +1696,11 @@ class Protocol(Base):
         tools = {t['name']: t for t in self.rpc({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/list'})['result']['tools']}
         self.assertEqual(set(tools), {'list_chats', 'waiting_for_reply', 'read_chat', 'search_messages',
                                       'lookup_person', 'get_media', 'send_replies', 'mark_read', 'transcribe',
-                                      'list_folders', 'edit_folder'})
+                                      'list_folders', 'edit_folder', 'read_chats', 'fix_sent'})
         self.assertEqual({n for n, t in inbox.TOOLS.items() if t['writes']},  # Telegram writes: behind permissions.ask
-                         {'send_replies', 'mark_read', 'transcribe', 'edit_folder'})
+                         {'send_replies', 'mark_read', 'transcribe', 'edit_folder', 'fix_sent'})
         not_read_only = {n for n, t in tools.items() if not t['annotations']['readOnlyHint']}
-        self.assertEqual(not_read_only, {'send_replies', 'mark_read', 'transcribe', 'edit_folder', 'get_media'})  # + local files
+        self.assertEqual(not_read_only, {'send_replies', 'mark_read', 'transcribe', 'edit_folder', 'fix_sent', 'get_media'})  # + local files
 
     def test_call_notification_and_errors(self):
         r = self.rpc({'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call',
@@ -1696,7 +1843,7 @@ except ImportError:
 @unittest.skipIf(telethon is None, 'Telethon not installed: uv run --with telethon==1.46.0 …')
 class RealTelethon(unittest.TestCase):
     def test_every_allowed_request_exists(self):
-        for name in inbox.READ_REQUESTS | inbox.WRITE_REQUESTS | inbox.MEDIA_REQUESTS:
+        for name in inbox.READ_REQUESTS | inbox.WRITE_REQUESTS | inbox.MEDIA_REQUESTS | inbox.FIX_REQUESTS:
             module, cls = name.split('.')
             req = getattr(getattr(functions, module), cls)
             self.assertEqual(inbox.request_name(req.__new__(req)), name)

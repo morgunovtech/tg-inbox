@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0 — 2026-12-17
+
+- `read_chats`: the latest messages of up to 20 chats in one call, over one connection. A chat that cannot be read is an error of that chat alone, and chats that did not fit the answer are named in `not_read`.
+- `fix_sent`: corrects the text of a message tg-inbox sent in the last 48 hours, or deletes it for everyone. The journal decides which messages are its own; scheduled ones are left to you. **Add `mcp__tg-inbox__fix_sent` to `permissions.ask`** (README, Setup), so that Claude Code asks before it.
+- Shorter instructions and tool descriptions for the model, without the words that assumed one particular owner.
+- `transcribe`: an unexpected error in the server stops the call instead of being noted on one message.
+
 ## 1.2.0 — 2026-12-17
 
 The first public release.

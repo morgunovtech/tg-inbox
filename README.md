@@ -5,7 +5,7 @@
 
 An MCP server that lets [Claude Code](https://claude.com/claude-code) read and triage **your own** Telegram account and answer in it — only after you approve the exact text. One Python file run with [uv](https://docs.astral.sh/uv/), on [Telethon](https://github.com/LonamiWebs/Telethon); no third-party Telegram MCP code.
 
-Ask Claude «what do I need to answer in Telegram?» and it lists the chats where someone waits for you, the promises you made and did not keep, the group mentions — then drafts the answers. Nothing leaves your account until you say yes, and Claude Code asks you again before every write.
+Ask Claude «what do I need to answer in Telegram?» and it lists the chats where someone waits for you, the promises you made and did not keep, the group mentions — then drafts the answers. Before a draft it shows what is easy to miss across chats: you already answered that person in a group you share, you already said hello today, two people share a first name. Nothing leaves your account until you say yes, and Claude Code asks you again before every write.
 
 **Why one more Telegram MCP.** A Telegram session is a key to the whole account: whoever holds it reads every chat and writes as you. Here that key is guarded in code, not in a prompt — a fixed allowlist of Telegram requests, chats that are never shown (login codes, bot tokens), no forwarding or uploading at all, no deleting except a message it sent itself, and a journal without texts. The model never sees the session, the API hash or your phone number.
 
@@ -20,11 +20,11 @@ Ask Claude «what do I need to answer in Telegram?» and it lists the chats wher
 | Tool | What it does | Changes anything in Telegram? |
 |---|---|---|
 | `list_chats` | chats with unread counts, folders, mute state | no |
-| `waiting_for_reply` | chats where the last word is not yours, short by default: your own last message, overdue promises, group mentions, noise flags (`likely_closed`, `unsolicited`, `bot_mention`; `hide_closed=true` hides them) | no |
-| `read_chat` | messages of one chat | no — no read receipts |
-| `read_chats` | the latest messages of up to 20 chats in one call, over one connection; chats that did not fit are named in `not_read` | no — no read receipts |
+| `waiting_for_reply` | chats where the last word is not yours, short by default: your own last message, overdue promises (also where your promise is the last word), group mentions, `answered_elsewhere` (you wrote after their message in a group you share where they write too), `namesakes` (people with one first name), noise flags (`likely_closed`, `unsolicited`, `bot_mention`; `hide_closed=true` hides them, never an overdue promise) | no |
+| `read_chat` | messages of one chat; for a person also `greeted_today` (hellos already said today) and `answered_elsewhere` | no — no read receipts |
+| `read_chats` | the latest messages of up to 20 chats in one call, over one connection, with `namesakes`; chats that did not fit are named in `not_read` | no — no read receipts |
 | `search_messages` | search one chat or all of them | no |
-| `lookup_person` | who a @username is: a contact or not, an existing chat, shared groups | no |
+| `lookup_person` | who a @username or a user id is: a contact or not, an existing chat, shared groups — Claude calls it before drafting to a person, so a first name is never taken for a person | no |
 | `get_media` | a document, photo, voice or video of a message into a private folder (`tg-inbox-media` in the temporary folder, 0700, up to 50 MB; a later `get_media` removes files older than a day) | no — the download cannot mark anything read or listened |
 | `list_folders` | your Telegram folders: id, name, rules, the chats in each | no |
 | `send_replies` | replies, follow-ups, reactions and first messages, all approved ones in one call; a text can be scheduled (`schedule_at`, ISO 8601 with an offset) into Telegram's own scheduled messages, and `chat: "me"` with `schedule_at` is a reminder in your Saved Messages | yes — behind your confirmation |

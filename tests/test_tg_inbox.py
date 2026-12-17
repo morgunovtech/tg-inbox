@@ -244,6 +244,7 @@ class FakeTelegram:
         self.download_fails = self.download_gives_nothing = False
         self.scheduled, self.saved_folders, self.save_fails = [], [], None
         self.fixable, self.fixed, self.fix_fails = None, [], {}
+        self.group_top_calls = 0
 
     @contextlib.contextmanager
     def writing(self):
@@ -326,6 +327,15 @@ class FakeTelegram:
         msgs = self.unread_mentions.get(peer, [])[-limit:]
         return msgs, {11: ANNA, 12: STRANGER, 22: TESTBOT}, self.mention_totals.get(peer, len(msgs))
 
+    async def group_tops(self, chats):
+        self.group_top_calls += 1
+        out = {}
+        for c in chats:
+            d = self._dialog(inbox.pid(c))
+            if d is not None and not d.archived:
+                out[inbox.pid(c)] = d.message
+        return out, set()
+
     async def archived(self, chats):
         ids = {inbox.pid(c) for c in chats}
         return ids & self.archived_groups, ids & self.unchecked_groups
@@ -356,6 +366,7 @@ class FakeTelegram:
         return d.dialog, d.message, d.entity, {inbox.pid(d.entity): d.entity}
 
     async def history(self, peer, limit, before_id, after_id):
+        peer = peer if isinstance(peer, (int, str)) else inbox.pid(peer)  # an entity of common_chats
         self.history_calls.append((peer, limit, before_id, after_id))
         msgs = self.histories.get(peer, [])
         if after_id is not None:  # forward: the first ones after the cursor
@@ -665,7 +676,7 @@ class ReadChat(Base):
 
     def test_unread_starts_after_what_was_read(self):
         p = self.payload('read_chat', chat=11, unread=True)
-        self.assertEqual(self.tg.history_calls[-1], (11, 30, None, 103))
+        self.assertEqual(self.tg.history_calls[0], (11, 30, None, 103))
         self.assertEqual([m['id'] for m in p['messages']], [104, 105])
         self.assertTrue(all(m['unread'] for m in p['messages']))
         self.assertEqual((p['latest_id'], p['read_up_to'], p['last_word'], p['seen_up_to']), (105, 103, 'them', 105))
@@ -1494,6 +1505,7 @@ class WaitingContext(Base):
         self.assertNotIn('bot_mention', family)  # unknown: shown, never hidden
 
     def test_hide_closed_leaves_out_the_noise_and_counts_it(self):
+        self.tg.by_id[101].message = 'Готово'  # no promise of his: an overdue one is never hidden
         anna = self.tg._dialog(11)
         anna.message, anna.dialog.top_message = Msg(106, 'спасибо 🙏'), 106
         p = self.payload('waiting_for_reply')
@@ -1504,6 +1516,7 @@ class WaitingContext(Base):
         self.assertEqual((p['hidden_closed'], p['waiting']), (2, 3))
 
     def test_hide_closed_fills_the_limit_from_further_down(self):
+        self.tg.by_id[101].message = 'Готово'
         anna = self.tg._dialog(11)
         anna.message, anna.dialog.top_message = Msg(106, 'ок', ago=dt.timedelta(minutes=1)), 106
         p = self.payload('waiting_for_reply', hide_closed=True, limit=1)
@@ -1536,6 +1549,151 @@ class WaitingContext(Base):
     def test_bots_never_wait(self):
         ids = [c['chat'] for c in self.payload('waiting_for_reply', days=60)['chats']]
         self.assertNotIn(14, ids)
+
+
+class Greetings(unittest.TestCase):
+    def test_a_hello_at_the_start_is_a_greeting(self):
+        for text in ('Привет!', 'привет, как ты?', 'Здравствуйте, Анна', 'Добрый день', 'доброе утро 🙂', '👋 Привет',
+                     'Ассалому алейкум', 'Assalomu alaykum', 'Salom', 'Hi Anna', 'hello', 'Good morning'):
+            self.assertTrue(inbox.is_greeting(text), text)
+        for text in ('Приветливый человек', 'Передай привет', 'Когда будет готово?', 'Добрый вечер был', '', None):
+            self.assertEqual(inbox.is_greeting(text), text == 'Добрый вечер был', text)
+
+    def test_greeted_is_said_of_today_only(self):
+        hi_me, hi_them = Msg(1, 'Привет!', out=True, ago=dt.timedelta(minutes=30)), Msg(2, 'Привет', ago=dt.timedelta(minutes=20))
+        answer = Msg(3, 'Отправил', out=True, ago=dt.timedelta(minutes=10))
+        self.assertTrue(inbox.greeted([hi_me], NOW))
+        self.assertTrue(inbox.greeted([hi_them, answer], NOW))  # their hello, then he wrote: hellos are done
+        self.assertFalse(inbox.greeted([hi_them], NOW))  # his first answer may say hello back
+        yesterday = Msg(1, 'Привет!', out=True, ago=dt.timedelta(days=2))
+        self.assertFalse(inbox.greeted([yesterday, Msg(2, 'Ну что?', ago=dt.timedelta(minutes=5))], NOW))
+
+
+class Signals(Base):
+    """What the first day of triage missed: answered_elsewhere, greeted_today, namesakes, own promises."""
+
+    FAMILY_ID = -1000000000500
+
+    def answered_in_family(self, ago_mine=dt.timedelta(minutes=10), theirs=True):
+        """Анна asked in private at NOW - 1h; the owner then wrote in «Семья», a group they share."""
+        mine = Msg(810, 'Будет в пятницу', out=True, ago=ago_mine)
+        mine.reply_to = Reply(805) if theirs else None
+        hist = [Msg(805, 'и тут спрошу', from_id=PeerUser(11 if theirs else 12), ago=dt.timedelta(minutes=30)), mine]
+        self.tg.histories[self.FAMILY_ID] = hist
+        family = self.tg._dialog(self.FAMILY_ID)
+        family.message, family.dialog.top_message = mine, 810
+
+    def anna(self, **args):
+        return next(c for c in self.payload('waiting_for_reply', **args)['chats'] if c['chat'] == 11)
+
+    def test_answered_elsewhere_points_at_the_shared_group(self):
+        self.answered_in_family()
+        found = self.anna()['answered_elsewhere']
+        self.assertEqual(found, {'chat': self.FAMILY_ID, 'name': 'Семья', 'id': 810,
+                                 'date': inbox.short_date(NOW - dt.timedelta(minutes=10)), 'text': 'Будет в пятницу',
+                                 'reply_to_them': True})
+        self.assertIn('answered_elsewhere', self.anna(compact=False))
+
+    def test_not_answered_elsewhere(self):
+        self.answered_in_family(ago_mine=dt.timedelta(hours=2))  # he wrote there before their message
+        self.assertNotIn('answered_elsewhere', self.anna())
+        self.answered_in_family(theirs=False)  # a group where they do not write
+        self.assertNotIn('answered_elsewhere', self.anna())
+        self.answered_in_family()
+        self.tg.common[11] = []  # no group in common
+        self.assertNotIn('answered_elsewhere', self.anna())
+
+    def test_a_quiet_group_is_not_read_and_a_busy_one_once(self):
+        self.anna()  # «Семья» has nothing newer than Анна's message: no history read
+        self.assertNotIn(self.FAMILY_ID, [c[0] for c in self.tg.history_calls])
+        self.answered_in_family()
+        self.tg.common[12] = [FAMILY]  # the stranger shares it too
+        self.tg.histories[12] = [Msg(200, 'Добрый день'), Msg(201, 'Здравствуйте, предложение')]
+        self.payload('waiting_for_reply')
+        self.assertEqual([c for c in self.tg.history_calls if c[0] == self.FAMILY_ID], [(self.FAMILY_ID, 30, None, None)])
+
+    def test_an_archived_shared_group_is_not_looked_at(self):
+        self.answered_in_family()
+        self.tg._dialog(self.FAMILY_ID).archived = True
+        self.assertNotIn('answered_elsewhere', self.anna())
+        p = self.payload('read_chat', chat=11)
+        self.assertNotIn('answered_elsewhere', p)
+
+    def test_the_budget_and_a_failure_are_said(self):
+        self.answered_in_family()
+        with mock.patch.object(inbox, 'ELSEWHERE_PEOPLE', 0):
+            p = self.payload('waiting_for_reply')
+        self.assertNotIn('answered_elsewhere', next(c for c in p['chats'] if c['chat'] == 11))
+        self.assertEqual(p['elsewhere_unchecked'], 2)  # Анна and the stranger
+
+        async def broken(peer):
+            raise RuntimeError('flood')
+        self.tg.common_chats = broken
+        p = self.payload('waiting_for_reply')
+        self.assertEqual((len(p['chats']), p['elsewhere_unchecked']), (3, 2))
+        self.assertEqual(self.payload('read_chat', chat=11)['context'], 'unavailable (RuntimeError)')
+
+    def test_read_chat_of_a_person_says_it_too(self):
+        self.answered_in_family()
+        p = self.payload('read_chat', chat=11)
+        self.assertEqual((p['answered_elsewhere']['chat'], p['answered_elsewhere']['id']), (self.FAMILY_ID, 810))
+        self.assertEqual(self.tg.group_top_calls, 1)  # where each shared group stands: one request
+        self.assertNotIn('answered_elsewhere', self.payload('read_chat', chat=11, before_id=105))  # an older page
+        self.assertNotIn('answered_elsewhere', self.payload('read_chat', chat=13))  # the last word is his
+
+    def test_greeted_today_in_read_chat(self):
+        self.tg.histories[11] = [Msg(101, 'Привет!', out=True, ago=dt.timedelta(minutes=50)), Msg(105, 'когда?')]
+        self.assertTrue(self.payload('read_chat', chat=11)['greeted_today'])
+        self.tg.histories[11][0].date = NOW - dt.timedelta(days=2)
+        self.assertNotIn('greeted_today', self.payload('read_chat', chat=11))
+        self.tg.histories[-1000000000500] = [Msg(801, 'Всем привет', out=True)]
+        self.assertNotIn('greeted_today', self.payload('read_chat', chat=self.FAMILY_ID))  # people only
+
+    def test_greeted_today_reads_back_to_the_start_of_the_day(self):
+        self.tg.histories[11] = [Msg(101, 'Привет!', out=True, ago=dt.timedelta(hours=3)),
+                                 Msg(104, 'вопрос', ago=dt.timedelta(minutes=50)), Msg(105, 'когда?')]
+        self.tg._dialog(11).dialog.read_inbox_max_id = 101
+        p = self.payload('read_chat', chat=11, unread=True)  # the page starts after his hello
+        self.assertEqual(([m['id'] for m in p['messages']], p['greeted_today']), ([104, 105], True))
+        self.assertEqual(self.tg.history_calls[1], (11, inbox.GREET_LOOK, 104, None))
+        with mock.patch.object(inbox, 'GREET_READS', 0):
+            self.assertNotIn('greeted_today', self.payload('read_chat', chat=11, unread=True))
+
+    def test_namesakes_are_two_people(self):
+        one, two = User(30, 'Ильдар'), User(31, 'Ильдар')
+        self.tg.dialog_list += [Dialog(one, Msg(3001, 'созвон в 5?')), Dialog(two, Msg(3101, 'документы у тебя'))]
+        p = self.payload('waiting_for_reply')
+        by_id = {c['chat']: c for c in p['chats']}
+        self.assertEqual((by_id[30]['namesakes'], by_id[31]['namesakes']), ([31], [30]))
+        self.assertNotIn('namesakes', by_id[11])
+        p = self.payload('read_chats', chats=[30, 31, 11])
+        self.assertEqual([c.get('namesakes') for c in p['chats']], [[31], [30], None])
+
+    def test_an_overdue_promise_of_his_waits_though_the_last_word_is_his(self):
+        oleg = self.tg._dialog(13)
+        oleg.message = Msg(301, 'Узнаю у бухгалтера и вернусь', out=True, ago=dt.timedelta(days=2))
+        rec = next(c for c in self.payload('waiting_for_reply')['chats'] if c['chat'] == 13)
+        self.assertEqual((rec['why'], rec['from'], rec['promise_overdue'], rec['promised']),
+                         (inbox.OWN_PROMISE, 'me', True, 'вернусь'))
+        self.assertNotIn('answered_elsewhere', rec)
+        oleg.message.date = NOW - dt.timedelta(hours=2)  # not due yet
+        self.assertNotIn(13, [c['chat'] for c in self.payload('waiting_for_reply')['chats']])
+        self.assertEqual(inbox.promise_in('Узнаю у бухгалтера'), ('узнаю', 24 * 3600))
+
+    def test_an_overdue_promise_is_never_hidden_as_noise(self):
+        self.tg._dialog(11).dialog.read_outbox_max_id = 101
+        self.tg.by_id[101] = Msg(101, 'Посмотрю завтра', out=True, ago=dt.timedelta(days=3), peer=PeerUser(11))
+        anna = self.tg._dialog(11)
+        anna.message, anna.dialog.top_message = Msg(106, 'ок 👍'), 106
+        rec = self.anna(hide_closed=True)
+        self.assertTrue(rec['likely_closed'] and rec['promise_overdue'])
+
+    def test_the_instructions_send_agents_to_lookup_person_first(self):
+        self.assertIn('lookup_person', inbox.INSTRUCTIONS)
+        self.assertIn('never a first name', inbox.INSTRUCTIONS)
+        self.assertIn('before drafting', inbox.TOOLS['lookup_person']['description'])
+        for flag in ('answered_elsewhere', 'greeted_today', 'namesakes'):
+            self.assertIn(flag, inbox.INSTRUCTIONS)
 
 
 class LookupPerson(Base):
@@ -1890,6 +2048,28 @@ class RealTelethon(unittest.TestCase):
                          ('💼', 3, True, [], [family]))
         self.assertEqual(base.pinned_peers, [family])  # what Telegram gave is not changed in place
         self.assertEqual([inbox.pid(anna), inbox.pid(family)], [11, -1000000000500])
+
+    def test_group_tops_reads_one_request_and_leaves_the_archive_out(self):
+        from telethon import types
+        family, old = types.InputPeerChannel(500, 2), types.InputPeerChat(70)
+        top = types.Message(id=7, peer_id=types.PeerChannel(500), date=NOW, message='x', out=True)
+
+        def dialog(peer, top_message, folder_id=None):
+            return types.Dialog(peer=peer, top_message=top_message, read_inbox_max_id=0, read_outbox_max_id=0,
+                                unread_count=0, unread_mentions_count=0, unread_reactions_count=0,
+                                unread_poll_votes_count=0, notify_settings=types.PeerNotifySettings(),
+                                folder_id=folder_id)
+
+        class Client:
+            async def __call__(self, request):
+                inbox.check_request(request, writes=False)  # a read
+                self.request = request
+                return SimpleNamespace(dialogs=[dialog(types.PeerChannel(500), 7), dialog(types.PeerChat(70), 3, 1)],
+                                       messages=[top], chats=[], users=[])
+        client = Client()
+        tops, unchecked = asyncio.run(inbox.Telegram(client).group_tops([family, old]))
+        self.assertEqual((tops, unchecked), ({-1000000000500: top}, set()))
+        self.assertEqual([p.peer for p in client.request.peers], [family, old])
 
     def test_only_a_sign_out_is_not_signed_in(self):
         from telethon import errors

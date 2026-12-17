@@ -511,9 +511,12 @@ def audit(entry: dict) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     line = json.dumps({'ts': dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat(), **entry},
                       ensure_ascii=False)
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    with os.fdopen(fd, 'a', encoding='utf8') as f:
-        f.write(line + '\n')
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, 'ab') as f:
+        size = os.fstat(fd).st_size
+        # a line cut short by a crash has no end: close it, or this line would join it and be lost with it
+        torn = size > 0 and os.pread(fd, 1, size - 1) != b'\n'
+        f.write((b'\n' if torn else b'') + line.encode('utf8') + b'\n')
 
 
 def journal_since(cutoff: float):
@@ -1271,8 +1274,9 @@ COUNT_WORDS = {'пару': 2, 'два': 2, 'две': 2, 'три': 3, 'четыр
                'fifteen': 15, 'twenty': 20, 'thirty': 30}
 RELATIVE = re.compile(
     r'\bчерез\s+(?:(?P<n>\d{1,3}|пару|два|две|три|четыре|пять|десять|пятнадцать|двадцать|тридцать|сорок)\s+)?'
-    r'(?P<unit>полчаса|минут\w*|час\w*)'
-    r'|\bin\s+(?P<en>\d{1,3}|an?|half\s+an|two|three|five|ten|fifteen|twenty|thirty)\s+(?P<eunit>minutes?|mins?|hours?)\b',
+    r'(?P<unit>полчаса|минут(?:у|ы|ку|ки|ок)?|мин|час(?:а|ов|ик)?)\b'  # «через часть…» is not an hour
+    r'|\bin\s+(?P<en>\d{1,3}|an?|half\s+an|two|three|five|ten|fifteen|twenty|thirty)\s+(?P<eunit>minutes?|mins?|hours?)\b'
+    r'(?!\s+(?:of|ago)\b)',  # «in 2 hours of traffic», «checked in 15 mins ago» look back, not ahead
     re.IGNORECASE)
 
 
@@ -1285,20 +1289,25 @@ def relative_seconds(found: re.Match) -> int:
     return n * (60 if unit.startswith(('мин', 'min')) else 3600)
 
 
-# A promise in a message and when it is due, as (words, seconds after the message, the day it
-# names): a time counted from the message first, then a day («сегодня» is due when that day ends
-# where the owner lives, «завтра» when the next one does — the seconds are for promise_in's callers
-# with no clock), then plain «I will» verbs.
-PROMISES = (
+# A time a message names, as (pattern, seconds after the message, the day it names): a time
+# counted from the message, a day («сегодня» is due when that day ends where the owner lives,
+# «завтра» when the next one does — the seconds are for promise_in's callers with no clock), a
+# weekday or a week (due in eight days: never called overdue inside the week it may mean).
+PROMISE_TIMES = (
     (RELATIVE, relative_seconds, None),
     (re.compile(r'\bсегодня\b|в течение дня|\bвечером\b|\btoday\b|\btonight\b', re.IGNORECASE), 12 * 3600, 0),
     (re.compile(r'\bзавтра\b|\btomorrow\b', re.IGNORECASE), 36 * 3600, 1),
+    (re.compile(r'\b(?:в|во)\s+(?:понедельник|вторник|среду|четверг|пятницу|субботу|воскресенье)\b|'
+                r'\b(?:к|до)\s+(?:понедельник[уа]|вторник[уа]|сред[еы]|четверг[уа]|пятниц[еы]|суббот[еы]|воскресень[юя])\b|'
+                r'\b(?:on|by)\s+(?:mon|tues|wednes|thurs|fri|satur|sun)day\b', re.IGNORECASE), 8 * 86400, None),
     (re.compile(r'на следующей неделе|на неделе\b|\bnext week\b', re.IGNORECASE), 8 * 86400, None),
-    (re.compile(r"\bверн[уё]сь\b|\bотпишу(?:сь)?\b|\bнапишу\b|\bотвечу\b|\bпосмотрю\b|\bгляну\b|\bпришлю\b|\bскину\b|"
-                r"\bуточню\b|\bget back\b|\bi'll (?:send|check|reply|write)\b|\bwill (?:send|check|reply)\b", re.IGNORECASE),
-     24 * 3600, None),
-    (re.compile(r"\bузнаю\b|\bвыясню\b|\bпроверю\b|\bсделаю\b|\bотправлю\b|\bподготовлю\b|\bподумаю\b|"
-                r"\bi'll find out\b|\blet me check\b", re.IGNORECASE), 24 * 3600, None),
+)
+# Plain «I will» with no time named, due in a day: «I will come back with it» first, then «I will look into it».
+PROMISE_VERBS = (
+    re.compile(r"\bверн[уё]сь\b|\bотпишу(?:сь)?\b|\bнапишу\b|\bотвечу\b|\bпосмотрю\b|\bгляну\b|\bпришлю\b|\bскину\b|"
+               r"\bуточню\b|\bget back\b|\bi'll (?:send|check|reply|write)\b|\bwill (?:send|check|reply)\b", re.IGNORECASE),
+    re.compile(r"\bузнаю\b|\bвыясню\b|\bпроверю\b|\bсделаю\b|\bотправлю\b|\bподготовлю\b|\bподумаю\b|"
+               r"\bi'll find out\b|\blet me check\b", re.IGNORECASE),
 )
 
 # A hello at the start of a message: a draft after one today does not open with another.
@@ -1330,13 +1339,33 @@ def is_closer(text: str | None, kind: str | None = None) -> bool:
             and any(w in CLOSERS for w in words))
 
 
+def _said(pattern: re.Pattern, text: str) -> re.Match | None:
+    """The first place `pattern` is said in `text` outside a question («Сможешь завтра?» promises nothing)."""
+    for found in pattern.finditer(text):
+        end = re.search(r'[.!?…\n]', text[found.end():])
+        if end is None or end.group(0) != '?':
+            return found
+    return None
+
+
 def _promise(text: str | None) -> tuple[str, int, int | None] | None:
+    """(words, seconds after the message, the day named) of a promise in a text. Of several
+    times named the latest counts — «Сегодня не успею, пришлю завтра», «в пятницу вечером»,
+    «завтра через час после планёрки»: a promise called overdue too early is the worse mistake."""
     text = text or ''
-    for pattern, due, day in PROMISES:
-        for found in pattern.finditer(text):
-            end = re.search(r'[.!?…\n]', text[found.end():])
-            if end is None or end.group(0) != '?':
-                return found.group(0).lower(), due(found) if callable(due) else due, day
+    named = None
+    for pattern, due, day in PROMISE_TIMES:
+        found = _said(pattern, text)
+        if found is not None:
+            seconds = due(found) if callable(due) else due
+            if named is None or seconds > named[1]:
+                named = (found.group(0).lower(), seconds, day)
+    if named is not None:
+        return named
+    for pattern in PROMISE_VERBS:
+        found = _said(pattern, text)
+        if found is not None:
+            return found.group(0).lower(), 24 * 3600, None
     return None
 
 
@@ -1959,19 +1988,19 @@ async def t_send_replies(ctx: Ctx, replies: list) -> dict:
             if now_cid != cid:  # an @username moved to another chat: the checked chat is not the planned one
                 raise Fail(REFUSED, f'chat {cid} changed during the send: check it again')
             item = {'chat': cid, **({'new_chat': True, 'contact': contact} if contact is not None else {})}
-            sent.append(item)  # filled as each part goes out: a failure later still lists what went
+            sent.append(item)  # filled as each part goes out; a failure drops it if nothing of it left
             if r.get('reaction'):
                 target = r.get('react_to') or top_id
                 try:
                     with ctx.tg.writing():
                         await ctx.tg.react(peer, target, r['reaction'])
-                except Exception as e:  # Telegram's refusal, said in plain words
-                    if 'REACTION' in f'{type(e).__name__} {e}'.upper():
-                        sent.pop()
+                except Exception as e:
+                    # Telegram's refusal of the emoji, said in plain words — by its code: the error's
+                    # text names the request (SendReactionRequest) whatever went wrong
+                    if 'REACTION' in telegram_code(e):
                         raise Fail(REFUSED, f'chat {cid}: Telegram refused this reaction — the chat allows '
                                             'only some reactions; choose another or leave it out') from None
                     if not_applied(e):
-                        sent.pop()
                         raise
                     item['unknown'] = 'reaction'
                     _journal_sent({'chat': cid}, 'unknown')
@@ -1979,14 +2008,10 @@ async def t_send_replies(ctx: Ctx, replies: list) -> dict:
                 item['reacted_to'] = target
                 _journal_sent({'chat': cid, 'reacted_to': target})
             if r['text']:
-                if r.get('reaction'):  # the reaction took time: the chat may have moved again
-                    try:
-                        if (await check_reply(ctx, r['chat'], r['seen_up_to'], r.get('react_to')))[1] != cid:
-                            raise Fail(REFUSED, f'chat {cid} changed during the send: check it again')
-                    except Fail:
-                        if 'reacted_to' not in item:
-                            sent.pop()
-                        raise
+                if r.get('reaction') and \
+                        (await check_reply(ctx, r['chat'], r['seen_up_to'], r.get('react_to')))[1] != cid:
+                    # the reaction took time: the chat may have moved again
+                    raise Fail(REFUSED, f'chat {cid} changed during the send: check it again')
                 when = r.get('schedule_at')
                 if when is not None:
                     check_schedule(when)  # the checks took time
@@ -1995,8 +2020,6 @@ async def t_send_replies(ctx: Ctx, replies: list) -> dict:
                         msg_id = await ctx.tg.send(peer, r['text'], r.get('reply_to'), when)
                 except Exception as e:
                     if not_applied(e):
-                        if 'reacted_to' not in item:
-                            sent.pop()
                         raise
                     item['unknown'] = 'scheduled text' if when is not None else 'text'
                     _journal_sent({'chat': cid, **({'new': True} if contact is not None else {})}, 'unknown')
@@ -2017,10 +2040,12 @@ async def t_send_replies(ctx: Ctx, replies: list) -> dict:
                 item['marked_read'] = True
             except Exception:  # noqa: BLE001 — the reply is out; an unread chat is the lesser harm
                 item['marked_read'] = False
-    except Fail as f:
-        if not sent:
+    except BaseException as e:
+        # only what went, or may have, stays listed: a reply stopped before any part of it left is not «sent»
+        sent[:] = [s for s in sent if any(k in s for k in ('message_id', 'scheduled_id', 'reacted_to', 'unknown'))]
+        if not isinstance(e, Fail) or not sent:
             raise
-        raise Fail(f.code, f'{f}. Already sent before this: ' +
+        raise Fail(e.code, f'{e}. Already sent before this: ' +
                    ', '.join(f'chat {s["chat"]} ({_what(s)})' for s in sent) + ' — do not send those again') from None
     return {'sent': sent}
 
@@ -2116,6 +2141,8 @@ async def check_reply(ctx: Ctx, chat, seen_up_to: int | None, react_to: int | No
         if seen_up_to is not None:
             raise Fail(REFUSED, 'there is no chat with them yet: leave seen_up_to out')
         return peer, cid, None, bool(getattr(entity, 'contact', False))
+    if top is None and seen_up_to is not None:  # nothing to have read: a cursor here is another chat's
+        raise Fail(REFUSED, f'chat {cid} has no message yet: leave seen_up_to out')
     if top is not None:
         if seen_up_to is None:
             raise Fail(REFUSED, f'chat {cid} has messages: read it first and pass seen_up_to')
@@ -2266,7 +2293,8 @@ def by_rule(f, entity) -> bool:
     contact = bool(getattr(entity, 'contact', False))
     return bool((getattr(f, 'contacts', False) and kind == 'person' and contact) or
                 (getattr(f, 'non_contacts', False) and kind == 'person' and not contact) or
-                (getattr(f, 'groups', False) and kind == 'group') or (getattr(f, 'bots', False) and kind == 'bot'))
+                (getattr(f, 'groups', False) and kind == 'group') or (getattr(f, 'bots', False) and kind == 'bot') or
+                (getattr(f, 'broadcasts', False) and kind == 'channel'))
 
 
 def close_folders(config: dict, folders: list) -> None:
@@ -2284,8 +2312,10 @@ def close_folders(config: dict, folders: list) -> None:
                               f'(entry {n}): nothing is shown until the name is fixed or removed')
         for f in found:
             out = {pid(x) for x in getattr(f, 'exclude_peers', None) or []}
+            # a peer with no id of its own (Saved Messages as «self») is None: never an id to close —
+            # a forward whose source is hidden has None there too
             config['exclude_ids'] |= {pid(x) for x in [*(getattr(f, 'pinned_peers', None) or []),
-                                                       *(getattr(f, 'include_peers', None) or [])]}
+                                                       *(getattr(f, 'include_peers', None) or [])]} - {None}
             if any(getattr(f, flag, False) for flag in RULE_FLAGS[:5]):
                 config['exclude_rules'].append({'folder': f, 'out': out})
 
@@ -3179,6 +3209,8 @@ def doctor() -> int:
             say('ok', 'the API credentials are found')
         except Fail as f:
             say('fail', str(f))
+        except (OSError, ValueError) as e:  # a folder, no permission, not text
+            say('fail', f'credentials_file of {config_path()} cannot be read ({type(e).__name__})')
         try:
             sdir = session_dir()
             session = Path(str(session_file()) + '.session')
@@ -3218,7 +3250,10 @@ def doctor() -> int:
         with contextlib.suppress(OSError):
             files = sum(1 for f in media_path().iterdir() if f.is_file())
             say('ok', f'{files} downloaded file(s) in {media_path()}; those older than a day go when the server starts')
-    if read_only():
+    if config is None:  # writes are off until the config is fixed; whether they stay off after is unknown
+        say('warn', 'the tools that write are off while the config cannot be read')
+        _permission_checks(say)
+    elif read_only():
         say('ok', 'read-only: the tools that write are off, permissions.ask is not needed')
     else:
         _permission_checks(say)

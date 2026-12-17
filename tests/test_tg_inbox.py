@@ -429,8 +429,8 @@ class FakeTelegram:
 
     async def react(self, peer, msg_id, emoji):
         assert self.writes, 'reaction outside writing()'
-        if self.react_fails:
-            raise RuntimeError('REACTION_INVALID') if self.react_fails is True else self.react_fails
+        if self.react_fails:  # True: Telegram refuses the emoji; an exception: that one
+            raise RPCError('REACTION_INVALID') if self.react_fails is True else self.react_fails
         self.reactions.append((peer, msg_id, emoji))
         if self.after_react:
             self.after_react(self)
@@ -2962,6 +2962,29 @@ class Doctor(Base):
             self.assertEqual(inbox.main(['nonsense']), 2)
         self.assertIn('`doctor`', err.getvalue())
 
+    def test_a_credentials_file_that_cannot_be_read_is_a_finding_not_a_crash(self):
+        self.set_up()
+        self.settings(permissions={'ask': list(inbox.ASK_RULES)})
+        folder = Path(self.tmp.name) / 'a-folder'
+        folder.mkdir()
+        not_text = Path(self.tmp.name) / 'keys.bin'
+        not_text.write_bytes(b'\xff\xfe\x00\x01')
+        for path in (folder, not_text):
+            write_config({'account_id': ME, 'credentials_file': str(path)})
+            code, out = self.run_doctor()
+            self.assertEqual(code, inbox.ERROR, path)
+            self.assertIn('cannot be read (', out)
+            self.assertIn('names all 5 tools that write', out)  # the rest of the look still happens
+
+    def test_a_broken_config_is_not_called_read_only(self):
+        self.set_up()
+        write_config('{')
+        code, out = self.run_doctor()
+        self.assertEqual(code, inbox.ERROR)
+        self.assertNotIn('permissions.ask is not needed', out)
+        self.assertIn('the tools that write are off while the config cannot be read', out)
+        self.assertIn('none of the 5 permissions.ask rules is set', out)  # and the rules are still looked at
+
 
 class Limits(Base):
     def test_the_instructions_fit_what_claude_code_keeps(self):
@@ -3024,6 +3047,141 @@ class ScheduledGuard(Guard):
                 self.run_call(fake_request('messages', name))
             with self.account.writing(), self.assertRaises(inbox.Fail):
                 self.run_call(fake_request('messages', name))
+
+
+# --- what an independent review of 1.5.0 found ---------------------------------------
+
+
+class Reviewed(Sending):
+    def test_a_reply_stopped_before_it_left_is_not_listed_as_sent(self):
+        """The time of a scheduled reply runs out while an earlier reply of the batch goes."""
+        real = inbox.check_schedule
+        calls = []
+
+        def expires_on_the_second_look(when):
+            calls.append(when)
+            if len(calls) > 1:
+                raise inbox.Fail(inbox.REFUSED, 'schedule_at is not at least a minute ahead')
+            real(when)
+        with mock.patch.object(inbox, 'check_schedule', expires_on_the_second_look):
+            said = self.error('send_replies', replies=[
+                {'chat': 11, 'text': 'а', 'seen_up_to': 105},
+                {'chat': 12, 'text': 'б', 'seen_up_to': 201, 'schedule_at': later(hours=1)}])
+        self.assertIn('Already sent before this: chat 11 (#9001)', said)
+        self.assertNotIn('chat 12 (', said)
+        self.assertEqual(self.journal()[-1]['sent'], [{'chat': 11, 'message_id': 9001, 'length': 1, 'marked_read': True}])
+        self.assertEqual((len(self.tg.sent), self.tg.scheduled), (1, []))
+
+    def test_a_lone_reply_stopped_before_it_left_leaves_nothing_listed(self):
+        with mock.patch.object(inbox, 'check_schedule', side_effect=[None, inbox.Fail(inbox.REFUSED, 'too late')]):
+            said = self.error('send_replies', replies=[{'chat': 12, 'text': 'б', 'seen_up_to': 201,
+                                                        'schedule_at': later(hours=1)}])
+        self.assertNotIn('Already sent', said)
+        self.assertNotIn('sent', self.journal()[-1])
+
+    def test_a_bug_half_way_still_lists_only_what_went(self):
+        self.tg.after_send = lambda tg: setattr(tg, 'send_fails', KeyError('a bug'))
+        with contextlib.redirect_stderr(io.StringIO()):
+            said = self.error('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105},
+                                                       {'chat': 12, 'text': 'б', 'seen_up_to': 201}])
+        self.assertIn('chat 11 (#9001)', said)
+        self.assertIn('chat 12 (text: outcome unknown)', said)  # the request left: a bug after it proves nothing
+
+    def test_only_a_refusal_of_the_emoji_is_called_one(self):
+        self.tg.react_fails = FloodWaitError('FLOOD_WAIT_30')  # its text names SendReactionRequest too
+        with contextlib.redirect_stderr(io.StringIO()):
+            said = self.error('send_replies', replies=[{'chat': 11, 'reaction': '👍', 'seen_up_to': 105}])
+        self.assertNotIn('refused this reaction', said)
+        self.assertNotIn('Already sent', said)
+        self.tg.react_fails = RPCError('REACTIONS_TOO_MANY')
+        self.assertIn('refused this reaction', self.error('send_replies', replies=[
+            {'chat': 11, 'reaction': '👍', 'seen_up_to': 105}]))
+
+    def test_a_group_with_no_message_takes_no_cursor(self):
+        empty = Channel(900, 'Новая группа')
+        self.tg.dialog_list.append(Dialog(empty, None))
+        said = self.error('send_replies', replies=[{'chat': -1000000000900, 'text': 'а', 'seen_up_to': 105}])
+        self.assertIn('has no message yet: leave seen_up_to out', said)
+        self.assertEqual((self.tg.sent, self.tg.read_marks), ([], []))
+
+
+class InputPeerSelf:  # Telegram's «this account»: a peer with no id of its own
+    pass
+
+
+class ReviewedFolders(Base):
+    def close(self, *names):
+        write_config({'account_id': ME, 'exclude_folders': list(names)})
+
+    def test_a_folder_that_takes_channels_by_a_rule_closes_what_they_post(self):
+        self.tg.filters.append(DialogFilter('Каналы', broadcasts=True, id=4))
+        post = Msg(801, 'Новость из канала', from_id=PeerUser(11), fwd=Fwd(PeerChannel(600)))
+        self.tg.histories[-1000000000500] = [post]
+
+        async def history(peer, limit, before_id, after_id):
+            return [post], {11: ANNA, -1000000000600: NEWS}
+        self.tg.history = history
+        shown = self.payload('read_chat', chat=-1000000000500)['messages'][0]
+        self.assertEqual((shown['text'], shown['forwarded_from']), ('Новость из канала', 'Новости'))  # open: a forward stays
+        self.close('Каналы')
+        shown = self.payload('read_chat', chat=-1000000000500)['messages'][0]
+        self.assertEqual((shown['text'], shown['withheld']), ('', 'forwarded from a closed chat'))
+        self.assertNotIn('forwarded_from', shown)
+
+    def test_saved_messages_in_a_closed_folder_do_not_close_hidden_forwards(self):
+        self.tg.filters.append(DialogFilter('Личное', include=[InputPeerSelf(), PeerUser(12)], id=4))
+        self.close('Личное')
+        self.assertNotIn(None, self.closed_ids())
+        self.tg.histories[11] = [Msg(105, 'переслано от скрытого автора', fwd=Fwd(from_name='Кто-то'))]
+        shown = self.payload('read_chat', chat=11)['messages'][0]
+        self.assertEqual((shown['text'], shown['forwarded_from']), ('переслано от скрытого автора', 'Кто-то'))
+        self.assertIn('never shown (excluded)', self.error('read_chat', chat=12))
+
+    def closed_ids(self):
+        config = inbox.load_config()
+        inbox.close_folders(config, inbox.own_folders(self.tg.filters))
+        return config['exclude_ids']
+
+
+class ReviewedPromises(unittest.TestCase):
+    def test_of_several_times_the_latest_counts(self):
+        for text, word in (('Завтра вечером пришлю', 'завтра'), ('Сегодня не успею, пришлю завтра', 'завтра'),
+                           ('Завтра через час после планёрки скину', 'завтра'), ('В пятницу вечером скину', 'в пятницу'),
+                           ('Сегодня через час пришлю', 'сегодня'), ('пришлю к среде', 'к среде'),
+                           ('Гляну на следующей неделе, не сегодня', 'на следующей неделе'),
+                           ("I'll send it on Friday, not today", 'on friday')):
+            self.assertEqual(inbox.promise_in(text)[0], word, text)
+        self.assertEqual(inbox.promise_in('В пятницу вечером скину')[1], 8 * 86400)  # not tonight
+
+    def test_a_weekday_is_not_overdue_the_same_evening(self):
+        said = dt.datetime(2026, 12, 14, 10, 0, tzinfo=dt.UTC)  # a Monday
+        m = at('В пятницу вечером скину', said)
+        self.assertFalse(inbox.own_promise_due(m, said + dt.timedelta(days=5), TASHKENT))
+        self.assertTrue(inbox.own_promise_due(m, said + dt.timedelta(days=9), TASHKENT))
+
+    def test_words_that_only_look_like_a_time(self):
+        for text in ('через часть недели станет понятно', 'Пройдите через Часовую башню',
+                     'I was in 2 hours of traffic.', 'Checked in 15 mins ago', 'Работаю в тестовой среде'):
+            self.assertIsNone(inbox.promise_in(text), text)
+        for text, seconds in (('буду через часик', 3600), ('через пару минут', 120), ('через 5 мин', 300),
+                              ('через минутку', 60), ('in 2 hours', 7200)):
+            self.assertEqual(inbox.promise_in(text)[1], seconds, text)
+
+    def test_a_verb_that_comes_back_outranks_one_that_looks_into_it(self):
+        self.assertEqual(inbox.promise_in('Узнаю и вернусь'), ('вернусь', 24 * 3600))
+        self.assertEqual(inbox.promise_in('Узнаю'), ('узнаю', 24 * 3600))
+
+
+class ReviewedJournal(Base):
+    def test_a_line_cut_short_does_not_swallow_the_next(self):
+        inbox.audit({'tool': 'send_replies', 'phase': 'sent', 'chat': 11, 'message_id': 9001})
+        whole = inbox.audit_path().read_bytes()
+        inbox.audit_path().write_bytes(whole + b'{"ts": "2026-12-17T10:00:00+00:00", "tool": "send_rep')  # a crash mid-write
+        inbox.audit({'tool': 'send_replies', 'phase': 'sent', 'chat': 12, 'message_id': 9002})
+        self.assertEqual(inbox.sent_recently(), {(11, 9001), (12, 9002)})
+        self.assertEqual(inbox.sends_last_hour(), 2)
+        self.assertEqual(inbox.audit_path().read_bytes().count(b'\n'), 3)
+        self.assertEqual(oct(inbox.audit_path().stat().st_mode & 0o777), '0o600')
 
 
 # --- the documents say what the code does --------------------------------------------
@@ -3246,6 +3404,18 @@ class RealTelethon(unittest.TestCase):
         self.assertTrue(inbox.not_applied(refusal))  # Telegram answered no: nothing changed
         self.assertFalse(inbox.not_applied(lost))  # no answer: the outcome is unknown
         self.assertFalse(inbox.not_applied(TimeoutError()))
+
+    def test_only_telegrams_reaction_codes_read_as_a_refused_reaction(self):
+        from telethon import errors, types
+        request = functions.messages.SendReactionRequest(peer=types_peer(), msg_id=5)
+        self.assertIn('SendReactionRequest', str(errors.FloodWaitError(request=request, capture=30)))  # the text always names it
+        for error, refused in ((errors.ReactionInvalidError(request=request), True),
+                               (errors.FloodWaitError(request=request, capture=30), False),
+                               (errors.ChatWriteForbiddenError(request=request), False),
+                               (errors.MessageIdInvalidError(request=request), False)):
+            self.assertEqual('REACTION' in inbox.telegram_code(error), refused, type(error).__name__)
+            self.assertTrue(inbox.not_applied(error))  # each is Telegram's answer: nothing changed
+        self.assertIsNone(inbox.pid(types.InputPeerSelf()))  # why close_folders drops None
 
     def test_the_guard_overrides_the_method_every_request_passes(self):
         cls = inbox.guarded(TelegramClient)

@@ -13,11 +13,12 @@ Writing:
 - A text that already waits in a chat's scheduled messages is not scheduled twice (one new read request, `messages.GetScheduledHistoryRequest`, on the allowlist). `read_chat` shows what waits there (`scheduled`), `waiting_for_reply` says `scheduled_reply`.
 - A first message to a person whose dialog exists but is empty is a first message: `new_chat` in the answer, the limit of 5 new chats an hour.
 - `mark_read` that fails half-way names the chats already marked.
+- A reply stopped before any part of it left is no longer listed among what was sent; only Telegram's own refusal of the emoji is reported as a refused reaction (before, a flood wait read as one too).
 
 Reading:
 - A page larger than one answer is cut to whole messages and says `truncated`; the cursor continues where it stopped. The first chat of `read_chats` fits the answer too. A chat named in `not_read` leaves no receipt.
 - `scan_limit_reached` when the list is the newest 500 chats; `hidden_by` (which noise `hide_closed` hid); `partial` on an `answered_elsewhere` found in part of the shared groups; `greeted_unchecked` when today's start was not reached.
-- Promises: «через час», «через 30 минут», «in an hour» are due that long after the message, not a day later; «сегодня» and «завтра» end at midnight of your day (`timezone` in the config). An overdue promise of yours is listed up to 60 days back, whatever `days` says. `they_promised` on a chat whose last word is their promise; `promises` in `read_chat`: the candidates of the page, with the time each is due.
+- Promises: «через час», «через 30 минут», «in an hour» are due that long after the message, not a day later; «сегодня» and «завтра» end at midnight of your day (`timezone` in the config). Of several times in one message the latest counts («Сегодня не успею, пришлю завтра», «завтра вечером»), and a weekday («в пятницу», «on Friday») is due in eight days — a promise called overdue too early is the worse mistake. An overdue promise of yours is listed up to 60 days back, whatever `days` says. `they_promised` on a chat whose last word is their promise; `promises` in `read_chat`: the candidates of the page, with the time each is due.
 - A tool that only reads gives up after 3 minutes (a download after 10) and says so. A write has no deadline: stopped half-way, its outcome would be unknown.
 
 Setup and trust:
@@ -25,7 +26,7 @@ Setup and trust:
 - `read_only` in the config, or `TG_INBOX_READ_ONLY=1`: the five tools that write are not listed and not callable.
 - `exclude_folders`: Telegram folders whose chats are never shown — the ones named and the ones a rule takes.
 - `agents/tg-triage.md`: a Claude Code agent with the tg-inbox tools and nothing else — no shell, no files, no web for a message to reach.
-- A Telegram error is its class and code, never its text. The config is written whole or not at all. Old downloads go when the server starts, and a download of unknown size stops at the limit.
+- A Telegram error is its class and code, never its text. The config is written whole or not at all. A journal line cut short by a crash no longer swallows the line after it. Old downloads go when the server starts, and a download of unknown size stops at the limit.
 - README and SECURITY.md say where the texts go and what the server cannot promise.
 
 ## 1.4.0 — 2026-12-17

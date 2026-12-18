@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.6.2 — 2026-12-18
+
+Texts for the agent only — the server's instructions, the `send_replies` description and `agents/tg-triage.md`; no tool behaves differently. On update: copy `agents/tg-triage.md` again if you use it.
+
+- `send_replies` takes one reply per chat in a call, as it has from the first release — but only its refusal said so. The instructions, the tool's description and the agent now say it before the call, with what follows for reminders: each is the chat `"me"`, so a call carries one. The agent merges the reminders of one day into one message and sends each further day's in a call of its own.
+- The agent reads the third person first: when a chat's move depends on someone else, it reads the owner's chat with that person before any draft — an answer there is what the draft is made of, silence makes the move a repeat question to them — and calls no such promise overdue before that.
+- «Waiting on them» is no longer a list to forget: for each chat the agent proposes a reminder to the owner, scheduled for the working day after their promise is due.
+- A time or a place of a meeting is never invented or left as a gap: the agent has no calendar and asks the owner.
+- The register is each person's own: the greeting, the address, the length and the emoji come from the owner's last 5–10 messages in that chat; a redirect or a refusal stays a suggestion; what the owner says about a reply is material, not wording; a person he helps as a favour gets no progress or deadline line; a tone the chat does not show is said, not guessed.
+- One pass: what only the owner knows is asked as at most five direct questions before the drafts, not as holes inside them; an approved text is not redrafted unless the chat changed; an item he passed over is not raised again in the session.
+
 ## 1.6.1 — 2026-12-18
 
 Two errors of the overview's kept look, found by a review of the last commit of 1.6.0 after it was merged. Nothing to do on update.

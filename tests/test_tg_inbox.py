@@ -4100,7 +4100,8 @@ class Docs(unittest.TestCase):
                      'Do not send it again', 'never a first name', 'runs read-only', '«nothing else»',
                      # and what the owner's corrections of 2026-12-18 added
                      'one reply per chat in a call', 'A third person first', 'is never invented',
-                     'propose a reminder to the owner'):
+                     'propose a reminder to the owner', 'at most five', 'his own last 5–10 messages',
+                     'a suggestion, not an instruction', 'material, not wording', 'as a favour'):
             self.assertIn(rule, body, rule)
 
 

@@ -8,6 +8,8 @@ Texts for the agent only — the server's instructions, the `send_replies` descr
 - The agent reads the third person first: when a chat's move depends on someone else, it reads the owner's chat with that person before any draft — an answer there is what the draft is made of, silence makes the move a repeat question to them — and calls no such promise overdue before that.
 - «Waiting on them» is no longer a list to forget: for each chat the agent proposes a reminder to the owner, scheduled for the working day after their promise is due.
 - A time or a place of a meeting is never invented or left as a gap: the agent has no calendar and asks the owner.
+- The register is each person's own: the greeting, the address, the length and the emoji come from the owner's last 5–10 messages in that chat; a redirect or a refusal stays a suggestion; what the owner says about a reply is material, not wording; a person he helps as a favour gets no progress or deadline line; a tone the chat does not show is said, not guessed.
+- One pass: what only the owner knows is asked as at most five direct questions before the drafts, not as holes inside them; an approved text is not redrafted unless the chat changed; an item he passed over is not raised again in the session.
 
 ## 1.6.1 — 2026-12-18
 

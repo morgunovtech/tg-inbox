@@ -98,7 +98,7 @@ import unicodedata
 import zoneinfo
 from pathlib import Path
 
-VERSION = '1.6.0'
+VERSION = '1.6.1'
 PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 
 DIALOG_SCAN = 500      # dialogs looked through per list
@@ -1363,6 +1363,7 @@ class Ctx:
         self.tz = config.get('tz')  # the owner's time zone; None is this machine's
         self.scanned = 0  # dialogs Telegram handed over for this call's list
         self.keeps_scan = True  # a call that writes neither uses a kept look at every chat nor leaves one
+        self.folders_kept = False  # whether the folders of this call are those of a kept look, not asked now
         self.scan: dict | None = None  # the look at every chat this call works with
         self._scheduled: dict[int, float] | None = None
         # answered_elsewhere: the call's budget [people, group reads], the groups already read,
@@ -1451,12 +1452,18 @@ async def t_list_chats(ctx: Ctx, unread_only: bool = True, folder: str | None = 
         chats.append(rec)
     ctx.chats = [c['chat'] for c in chats[:limit]]
     return {'folders': [r['title'] for r in rules], 'matched': len(chats), 'shown': min(len(chats), limit),
-            'scanned': len(dialogs), **scan_limit(ctx), 'chats': chats[:limit]}
+            'scanned': len(dialogs), **scan_limit(ctx), **mutes_unread(ctx), 'chats': chats[:limit]}
 
 
 def scan_limit(ctx: Ctx) -> dict:
     """scan_limit_reached: the list is the newest DIALOG_SCAN chats, older ones were not looked at."""
     return {'scan_limit_reached': True} if ctx.scanned >= DIALOG_SCAN else {}
+
+
+def mutes_unread(ctx: Ctx) -> dict:
+    """muted_unchecked: the account's default mutes could not be read, so `muted` is each chat's
+    own setting only — a chat silenced by the default for its kind is told as not muted."""
+    return {'muted_unchecked': True} if ctx.mute_defaults is None else {}
 
 
 # --- the whole account: what the owner may tidy up ------------------------------------
@@ -1484,8 +1491,11 @@ async def every_dialog(ctx: Ctx, fresh: bool = False, live: bool = False) -> tup
     then one list, and a long account is not read again for each of them — Telegram answers a
     burst of such reads with a pause. The folders and the default mutes are kept with them, so
     that a filter gives the same chats on every page. `fresh` reads everything again, `live`
-    the folders and the default mutes only (list_folders: the folders as they are now); a call
+    the folders only (list_folders: the folders as they are now, and the look goes on with them); a call
     that writes always reads everything, and every such call drops what was kept (call_tool).
+    The look is kept as soon as the two long lists are read — a failure of the small requests
+    after them does not cost a second read of the account — and default mutes that could not
+    be read are never kept as an answer: they are asked for again on every call until they come.
 
     Who is closed is decided on every call, from the config and the folders as they are then
     (call_tool) — but a folder of exclude_folders that takes people by «contacts» or
@@ -1494,23 +1504,24 @@ async def every_dialog(ctx: Ctx, fresh: bool = False, live: bool = False) -> tup
     keeps = ctx.keeps_scan and not closes_by_contact(ctx.config)
     scan = SCAN if (keeps and not fresh and SCAN.get('account') == ctx.me
                     and time.monotonic() - SCAN['at'] < SCAN_KEEP) else None
-    kept = scan is not None
     if scan is None:
         scan = {'account': ctx.me, 'main': await ctx.tg.dialogs(OVERVIEW_SCAN, wait=SCAN_WAIT),
                 'archive': await ctx.tg.dialogs(OVERVIEW_SCAN, True, wait=SCAN_WAIT),
                 'at': time.monotonic(), 'read': time.time(), 'own': {}}
-    ctx.scan = scan
-    main, archive = scan['main'], scan['archive']
-    if kept and not live:
-        filters, ctx.mute_defaults = scan['filters'], scan['defaults']
-    else:
-        filters = await ctx.tg.folders()
-        await read_mute_defaults(ctx)
-    if not kept:
-        scan.update({'filters': filters, 'defaults': ctx.mute_defaults})
         if keeps:
             SCAN.clear()
             SCAN.update(scan)
+            scan = SCAN
+    ctx.scan = scan
+    main, archive = scan['main'], scan['archive']
+    ctx.folders_kept = 'filters' in scan and not live
+    if not ctx.folders_kept:  # also what list_folders has just seen: the look goes on with it
+        scan['filters'] = await ctx.tg.folders()
+    filters = scan['filters']
+    if scan.get('defaults') is None:  # once read they are the look's: `muted` is told as of it on every page
+        await read_mute_defaults(ctx)
+        scan['defaults'] = ctx.mute_defaults
+    ctx.mute_defaults = scan['defaults']
     seen, dialogs = set(), []
     for d in [*main, *archive]:
         if pid(d.entity) not in seen:
@@ -1618,6 +1629,11 @@ async def t_overview_chats(ctx: Ctx, archived: bool | None = None, kinds: list |
     dialogs, filters, cut = await every_dialog(ctx, fresh=refresh)
     rules = folder_rules(filters)
     want_folder = folder.casefold() if folder else None
+    if want_folder and want_folder not in {r['title'].casefold() for r in rules} and ctx.folders_kept:
+        # the folders are those of the look, and this one may be newer than it: asked again, and
+        # the look goes on with the folders as they are now
+        filters = ctx.scan['filters'] = await ctx.tg.folders()
+        rules = folder_rules(filters)
     if want_folder and want_folder not in {r['title'].casefold() for r in rules}:
         raise Fail(REFUSED, f'no folder «{folder}». The folders: ' + (', '.join(r['title'] for r in rules) or 'none'))
     q = query.casefold().lstrip('@') if query else None
@@ -1665,7 +1681,7 @@ async def t_overview_chats(ctx: Ctx, archived: bool | None = None, kinds: list |
             'folders': [r['title'] for r in rules], 'matched': len(pairs), 'shown': len(shown), 'offset': offset,
             **({'next_offset': offset + len(shown)} if more else {}),
             **({'truncated': True} if len(shown) < min(limit, len(pairs) - offset) else {}),
-            **cut, **({'my_last_unchecked': unchecked} if unchecked else {}),
+            **cut, **mutes_unread(ctx), **({'my_last_unchecked': unchecked} if unchecked else {}),
             'chats': shown}
 
 
@@ -2390,6 +2406,7 @@ async def t_waiting_for_reply(ctx: Ctx, days: int = 14, limit: int = 30, compact
     ctx.chats = [c['chat'] for c in shown]
     mark_namesakes(shown)
     return {'days': days, 'waiting': len(candidates), 'shown': len(shown), 'scanned': len(dialogs), **scan_limit(ctx),
+            **mutes_unread(ctx),
             **({'hidden_closed': sum(hidden_by.values()), 'hidden_by': hidden_by} if hide_closed else {}),
             **({'elsewhere_unchecked': ctx.elsewhere_unchecked} if ctx.elsewhere_unchecked else {}),
             **({'not_looked_at': len(candidates) - looked} if looked < len(candidates) else {}),
@@ -3427,7 +3444,8 @@ TOOLS = {
                        '(muted_until when it ends; muted_by_default: by the account\'s setting for chats of that '
                        'kind, not the chat\'s own), folders, unread, mentions, last_date, and the owner\'s own part — '
                        'my_last (his newest message there) or never_wrote; neither on a channel, nor on a chat '
-                       'counted in my_last_unchecked (not looked at: ask for a smaller page). For a group or a '
+                       'counted in my_last_unchecked (not looked at: ask for a smaller page). muted_unchecked: the '
+                       'default mutes were not read, muted is the chat\'s own setting only. For a group or a '
                        'channel: public (has an @username: it can be joined again; public=false needs an invite to '
                        'come back), creator or admin (the owner\'s), members. totals counts the whole account, '
                        'whatever the filters; closed_chats is how many chats are never shown. Pages: next_offset; '

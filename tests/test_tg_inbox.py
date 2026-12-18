@@ -2996,6 +2996,11 @@ class Overview(Flow):
         self.tg.defaults_fail = True  # and once read they stay with the look, like the folders
         third = self.payload('overview_chats', own_activity=False, muted=True)
         self.assertEqual(('muted_unchecked' in third, third['matched']), (False, again['matched']))
+        self.tg.defaults_fail = False
+        self.tg.default_mutes['group'] = 0  # changed in Telegram between two pages: list_folders does not move the look
+        self.payload('list_folders')
+        fourth = self.payload('overview_chats', own_activity=False, muted=True)
+        self.assertEqual((fourth['matched'], fourth['as_of']), (again['matched'], first['as_of']))
 
     def test_a_folder_made_after_the_look_is_found_by_its_name(self):
         self.payload('overview_chats', own_activity=False, limit=1)

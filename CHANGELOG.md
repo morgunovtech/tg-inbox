@@ -5,7 +5,7 @@
 Two errors of the overview's kept look, found by a review of the last commit of 1.6.0 after it was merged. Nothing to do on update.
 
 - Default mutes that could not be read were kept with the look for its 10 minutes, and every page told `muted` from the chats' own settings without a word. They are no longer kept as an answer — the next call asks again — and while they are unread the answer says `muted_unchecked`, in `overview_chats`, `list_chats` and `waiting_for_reply`.
-- `overview_chats` with `folder` did not find a folder created or renamed in Telegram after the look, while `list_folders` showed it. A name the look does not know is now asked for again, and the look goes on with the folders as they are.
+- `overview_chats` with `folder` did not find a folder created or renamed in Telegram after the look, while `list_folders` showed it. A name the look does not know is now asked for again, and the look goes on with the folders as they are; `list_folders` brings them up to date too. The default mutes, once read, stay those of the look.
 - The look is kept as soon as the two long lists are read: a pause Telegram asks for in the small requests after them no longer costs a second read of the account.
 
 ## 1.6.0 — 2026-12-18

@@ -1491,7 +1491,7 @@ async def every_dialog(ctx: Ctx, fresh: bool = False, live: bool = False) -> tup
     then one list, and a long account is not read again for each of them — Telegram answers a
     burst of such reads with a pause. The folders and the default mutes are kept with them, so
     that a filter gives the same chats on every page. `fresh` reads everything again, `live`
-    the folders and the default mutes only (list_folders: the folders as they are now); a call
+    the folders only (list_folders: the folders as they are now, and the look goes on with them); a call
     that writes always reads everything, and every such call drops what was kept (call_tool).
     The look is kept as soon as the two long lists are read — a failure of the small requests
     after them does not cost a second read of the account — and default mutes that could not
@@ -1518,11 +1518,10 @@ async def every_dialog(ctx: Ctx, fresh: bool = False, live: bool = False) -> tup
     if not ctx.folders_kept:  # also what list_folders has just seen: the look goes on with it
         scan['filters'] = await ctx.tg.folders()
     filters = scan['filters']
-    if live or scan.get('defaults') is None:
+    if scan.get('defaults') is None:  # once read they are the look's: `muted` is told as of it on every page
         await read_mute_defaults(ctx)
-        if ctx.mute_defaults is not None:
-            scan['defaults'] = ctx.mute_defaults
-    ctx.mute_defaults = scan.get('defaults')
+        scan['defaults'] = ctx.mute_defaults
+    ctx.mute_defaults = scan['defaults']
     seen, dialogs = set(), []
     for d in [*main, *archive]:
         if pid(d.entity) not in seen:

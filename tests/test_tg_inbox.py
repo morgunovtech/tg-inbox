@@ -184,6 +184,14 @@ class DialogFilterDefault:
     pass
 
 
+class DialogFilters:
+    """What Telegram answers to the question about folders: an object that holds the list — not
+    a list itself —, new at every request."""
+
+    def __init__(self, filters):
+        self.filters = list(filters)
+
+
 # --- the account -------------------------------------------------------------------
 
 ANNA = User(11, 'Анна', username='anna', contact=True)
@@ -252,6 +260,7 @@ class FakeTelegram:
         self.default_mutes, self.defaults_fail = {'person': 0, 'group': 0, 'channel': 0}, False
         self.own, self.own_calls, self.flow, self.flow_fails, self.leavable = {}, [], [], {}, None
         self.scans = []  # every look at a dialog list: (limit, archived, wait)
+        self.own_slow, self.scan_fails = 0, None
 
     @contextlib.contextmanager
     def writing(self):
@@ -288,6 +297,8 @@ class FakeTelegram:
         if self.slow:
             await asyncio.sleep(self.slow)
         self.scans.append((limit, archived, wait))
+        if self.scan_fails:
+            raise self.scan_fails
         return [d for d in self.dialog_list if d.archived == archived][:limit]
 
     async def mute_defaults(self):
@@ -297,6 +308,8 @@ class FakeTelegram:
 
     async def own_last(self, peer):
         self.own_calls.append(peer)
+        if self.own_slow:
+            await asyncio.sleep(self.own_slow)
         got = self.own.get(peer)
         if isinstance(got, Exception):
             raise got
@@ -347,7 +360,7 @@ class FakeTelegram:
         return out
 
     async def folders(self):
-        return self.filters
+        return DialogFilters(self.filters)
 
     def _dialog(self, key):
         for d in self.dialog_list:
@@ -1111,7 +1124,7 @@ class SendReplies(Sending):
             return await real(ctx, chat, seen, react_to)
         with mock.patch.object(inbox, 'check_reply', counting):
             self.payload('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105}])
-        self.assertEqual(calls, [11, 11])  # in the plan, and again before the send
+        self.assertEqual(calls, [11, 11, 11])  # in the plan; before the send; and last, after the receipt was compared
 
     def test_a_reaction_alone_goes_on_the_newest_message(self):
         p = self.payload('send_replies', replies=[{'chat': 11, 'reaction': '👍', 'seen_up_to': 105}])
@@ -1194,7 +1207,7 @@ class SendReplies(Sending):
         async def moving(ctx, chat, seen, react_to=None):
             calls.append(chat)
             peer, cid, top, contact = await real(ctx, chat, seen, react_to)
-            return peer, (cid if len(calls) < 3 else 12), top, contact
+            return peer, (cid if len(calls) < 4 else 12), top, contact  # the plan, twice before the reaction, then the text
         with mock.patch.object(inbox, 'check_reply', moving):
             text = self.error('send_replies', replies=[{'chat': 'anna', 'reaction': '👍', 'text': 'а', 'seen_up_to': 105}])
         self.assertIn('changed during the send', text)
@@ -2247,6 +2260,19 @@ class ReadReceipt(Base):
         self.assertIn('chat 11 (reaction on #105)', said)
         self.assertEqual(self.tg.sent, [])
 
+    def test_a_message_that_comes_while_the_receipt_is_compared_stops_the_send(self):
+        self.payload('read_chat', chat=11)
+        real = inbox.check_context
+
+        async def slow(ctx, peer, cid, r):
+            out = await real(ctx, peer, cid, r)
+            self.tg._dialog(11).message = Msg(106, 'и ещё', from_id=PeerUser(11))  # arrives during that request
+            return out
+        with mock.patch.object(inbox, 'check_context', slow):
+            said = self.error('send_replies', replies=[self.reply])
+        self.assertIn('newer than #105', said)
+        self.assertEqual(self.tg.sent, [])
+
     def test_an_edit_of_an_older_message_of_the_page_stops_it_too(self):
         self.payload('read_chat', chat=11)
         self.tg.histories[11][0].edit_date = int((NOW + dt.timedelta(minutes=1)).timestamp())  # Telegram's own stamp
@@ -2416,8 +2442,9 @@ class ScheduledTwice(Sending):
     def test_a_scheduled_text_whose_time_passed_is_no_longer_named(self):
         when = later(hours=20)
         self.payload('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105, 'schedule_at': when}])
-        self.assertEqual(list(inbox.scheduled_by_journal()), [11])
-        self.assertEqual(inbox.scheduled_by_journal(now=time.time() + 21 * 3600), {})
+        self.assertEqual(list(inbox.scheduled_by_journal(ME)), [11])
+        self.assertEqual(inbox.scheduled_by_journal(ME, now=time.time() + 21 * 3600), {})
+        self.assertEqual(inbox.scheduled_by_journal(2000), {})  # another account's chat 11 is another chat
 
     def test_the_messages_stay_when_the_scheduled_list_cannot_be_read(self):
         self.payload('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105, 'schedule_at': later(hours=2)}])
@@ -2939,6 +2966,50 @@ class Overview(Flow):
             self.call(name, **args)
             self.assertEqual(inbox.SCAN, {}, name)
 
+    def test_a_filter_gives_the_same_chats_on_every_page_of_one_look(self):
+        first = self.payload('overview_chats', own_activity=False, muted=True)
+        self.assertEqual([c['chat'] for c in first['chats']], [DIGEST_ID])
+        # the mute ends, a folder appears and the default for groups changes — all after the look
+        inbox.SCAN['read'] -= 100
+        self.tg._dialog(DIGEST_ID).dialog.notify_settings.mute_until = int(time.time()) - 50
+        self.tg.filters.append(DialogFilter('Новая', id=9, include=[PeerUser(11)]))
+        self.tg.default_mutes['group'] = inbox.MUTE_FOREVER
+        again = self.payload('overview_chats', own_activity=False, muted=True)
+        self.assertEqual(([c['chat'] for c in again['chats']], again['folders']), ([DIGEST_ID], first['folders']))
+        self.assertIn('Новая', [f['title'] for f in self.payload('list_folders')['folders']])  # the folders as they are now
+        fresh = self.payload('overview_chats', own_activity=False, muted=True, refresh=True)
+        self.assertIn('Новая', fresh['folders'])
+        self.assertNotIn(DIGEST_ID, [c['chat'] for c in fresh['chats']])
+        self.assertIn(FAMILY_ID, [c['chat'] for c in fresh['chats']])
+
+    def test_nothing_is_kept_when_a_closed_folder_goes_by_contacts(self):
+        self.tg.filters.append(DialogFilter('Свои', id=9, contacts=True))
+        write_config({'account_id': ME, 'exclude_folders': ['Свои']})
+        first = self.chats(own_activity=False)
+        self.assertTrue(11 not in first and 13 not in first and 12 in first)
+        STRANGER.contact = True  # he becomes a contact a moment later: the next call must not show him from memory
+        self.addCleanup(setattr, STRANGER, 'contact', False)
+        self.assertNotIn(12, self.chats(own_activity=False))
+        self.assertEqual((len(self.tg.scans), inbox.SCAN), (4, {}))
+        self.assertNotIn(12, [c['chat'] for f in self.payload('list_folders')['folders'] for c in f['chats']])
+
+    def test_a_search_that_hangs_costs_its_chat_not_the_page(self):
+        self.tg.own_slow = 5
+        with mock.patch.object(inbox, 'OWN_SECONDS', 0.05), mock.patch.object(inbox, 'OWN_LEAST', 0.01):
+            p = self.payload('overview_chats')
+        self.assertEqual((len(self.tg.own_calls), p['shown']), (1, 12))
+        self.assertGreater(p['my_last_unchecked'], 1)
+        self.assertFalse(any('never_wrote' in c for c in p['chats']))
+
+    def test_the_folders_are_named_when_telegram_asks_to_wait_for_the_lists(self):
+        self.tg.scan_fails = FloodWaitError('FLOOD_WAIT_300')
+        self.tg.scan_fails.seconds = 300
+        p = self.payload('list_folders')
+        self.assertEqual((p['chats_unchecked'], [f['title'] for f in p['folders']]), (True, ['Работа', 'Люди']))
+        self.assertTrue(all('chats' not in f and f['folder'] for f in p['folders']))
+        self.assertIn('wait 300 s', p['note'])
+        self.assertTrue(self.call('overview_chats')['isError'])  # the overview has nothing to show without them
+
     def test_a_chat_closed_after_the_look_is_gone_from_its_next_page(self):
         first = self.payload('overview_chats', own_activity=False)
         write_config({'account_id': ME, 'exclude': [12]})
@@ -3173,7 +3244,11 @@ class MuteChats(Flow):
         # the archived channel, the muted group and the excluded one are not in the folder; a chat named in it is
         self.assertEqual({c['chat'] for c in p['chats']}, {FAMILY_ID, NEWS_ID, -70, MINE_ID, 15})
         # muted now: «not muted» drops them from the folder, all but the chat it names
-        self.assertEqual(set(self.chats(folder='Каналы', own_activity=False)), {15})
+        # … and the group where a mention waits: Telegram keeps such a chat in, and so do both tools
+        self.assertEqual(set(self.chats(folder='Каналы', own_activity=False)), {15, FAMILY_ID})
+        self.tg.flow.clear()
+        again = self.payload('mute_chats', folder='Каналы', mute=True)
+        self.assertEqual({c['chat'] for c in again['chats']}, {15, FAMILY_ID})
 
     def test_a_folder_shows_a_chat_as_telegrams_apps_do(self):
         rule = inbox.folder_rules([DialogFilter('Тихое', id=5, groups=True, exclude_muted=True, exclude_read=True,
@@ -3188,6 +3263,15 @@ class MuteChats(Flow):
         named = {'chat': 11, 'kind': 'person', 'muted': True, 'unread_now': False, 'archived': True}
         self.assertEqual(inbox.folders_of(named, rule), ['Тихое'])
 
+    def test_a_folder_that_goes_by_mutes_is_not_guessed_without_the_defaults(self):
+        self.tg.filters.append(DialogFilter('Громкие', id=5, groups=True, exclude_muted=True))
+        self.tg.defaults_fail = True
+        self.assertIn('default mutes could not be read', self.error('mute_chats', folder='Громкие', mute=True))
+        self.assertEqual(self.tg.flow, [])
+        # a chat with no setting of its own: muted or not, nobody knows — it gets a setting either way
+        p = self.payload('mute_chats', chats=[12], mute=False)
+        self.assertEqual((p['unmuted'], len(self.tg.flow)), (1, 1))
+
     def test_what_a_folder_mute_did_not_cover_is_said(self):
         self.tg.filters.append(DialogFilter('Дальние', id=5, include=[PeerUser(11), PeerUser(4242), PeerChannel(4343)]))
         p = self.payload('mute_chats', folder='Дальние', mute=True)
@@ -3195,7 +3279,8 @@ class MuteChats(Flow):
         with mock.patch.object(inbox, 'FLOW_MAX', 2):
             p = self.payload('mute_chats', folder='Люди', mute=True)  # Анна is muted already: three to go, room for two
         self.assertEqual((p['muted'], p['unchanged'], p['not_done'], p['left_for_next_call'], p['partial']), (2, 1, 1, 1, True))
-        self.assertEqual(len(p['chats']), 3)
+        self.assertEqual([c['result'] for c in p['chats']].count('not_done'), 1)  # the chat left for the next call is named
+        self.assertEqual(len(p['chats']), 4)
         with mock.patch.object(inbox, 'OVERVIEW_SCAN', 2):
             p = self.payload('mute_chats', folder='Люди', mute=False)
         self.assertTrue(p['scan_limit_reached'])
@@ -3523,7 +3608,7 @@ class JournalTail(Base):
         self.assertEqual(inbox.read_receipt(11, 105, ME), (1, 105, 3, 0))
 
     def test_no_journal_is_no_sends(self):
-        self.assertEqual((inbox.sends_last_hour(), inbox.sent_recently(ME), inbox.scheduled_by_journal()), (0, set(), {}))
+        self.assertEqual((inbox.sends_last_hour(), inbox.sent_recently(ME), inbox.scheduled_by_journal(ME)), (0, set(), {}))
         self.write([])
         self.assertEqual(list(inbox.journal_since(0)), [])
 
@@ -3934,7 +4019,7 @@ class Docs(unittest.TestCase):
         for flag in ('scan_limit_reached', 'not_looked_at', 'not_read', 'truncated', 'hidden_by', 'hidden_closed', 'partial',
                      'greeted_unchecked', 'elsewhere_unchecked', 'they_promised', 'promise_overdue', 'scheduled_reply',
                      'answered_elsewhere', 'greeted_today', 'likely_closed', 'unsolicited', 'bot_mention', 'namesakes',
-                     'my_last_unchecked', 'folder_unchecked', 'closed_skipped', 'left_for_next_call', 'not_done',
+                     'my_last_unchecked', 'folder_unchecked', 'chats_unchecked', 'closed_skipped', 'left_for_next_call', 'not_done',
                      'muted_by_default', 'never_wrote', 'scan_limit_in', 'stopped_by', 'closed_chats', 'invite_only'):
             self.assertIn(f"'{flag}'", code, flag)
             self.assertIn(flag, self.read('agents/tg-triage.md') + self.read('README.md'), flag)
@@ -4048,6 +4133,25 @@ class RealTelethon(unittest.TestCase):
         self.assertEqual(seen, [(500, 0, 5), (3000, 1, 30), (7, 0, 30)])
         self.assertEqual(client.flood_sleep_threshold, 5)  # back as it was, also after a failure
         self.assertEqual(TelegramClient.flood_sleep_threshold.fset is not None, True)  # Telethon lets it be set
+
+    def test_one_refusal_among_the_default_mutes_is_that_refusal(self):
+        from telethon import types
+        from telethon.errors import ChannelPrivateError, FloodWaitError, MultiError
+        requests = [functions.account.GetNotifySettingsRequest(peer=types.InputNotifyUsers()) for _ in range(3)]
+
+        def account(errors):
+            class Client:
+                async def __call__(self, batch):
+                    raise MultiError(errors, [None] * 3, requests)
+            return inbox.Telegram(Client())
+        refusal = ChannelPrivateError(requests[1])
+        self.assertFalse(hasattr(MultiError([None, refusal, None], [None] * 3, requests), 'message'))  # why it is opened
+        with self.assertRaises(ChannelPrivateError) as got:
+            asyncio.run(account([None, refusal, None]).mute_defaults())
+        self.assertFalse(inbox.stops_the_call(got.exception))  # read_mute_defaults falls back to the chats' own settings
+        wait = FloodWaitError(requests[2], 40)
+        with self.assertRaises(FloodWaitError):
+            asyncio.run(account([None, refusal, wait]).mute_defaults())  # a wait stops the call, whatever came with it
 
     def test_leaving_with_telethons_classes(self):
         from telethon import types

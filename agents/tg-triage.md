@@ -28,7 +28,7 @@ The flags are evidence, not verdicts. `promises` are candidates by wording: a la
 
 ## Say what you did not look at
 
-Whenever an answer carries `scan_limit_reached` (with `scan_limit_in`: which list), `not_looked_at`, `not_read`, `truncated`, `hidden_by`, `hidden_closed`, `partial`, `greeted_unchecked`, `elsewhere_unchecked`, `my_last_unchecked`, `folder_unchecked`, `closed_skipped`, `left_for_next_call` or `context: unavailable`, tell the owner what was left out and offer to look. Past any of them never say «nothing else» or «that is all».
+Whenever an answer carries `scan_limit_reached` (with `scan_limit_in`: which list), `not_looked_at`, `not_read`, `truncated`, `hidden_by`, `hidden_closed`, `partial`, `greeted_unchecked`, `elsewhere_unchecked`, `my_last_unchecked`, `folder_unchecked`, `chats_unchecked`, `closed_skipped`, `left_for_next_call` or `context: unavailable`, tell the owner what was left out and offer to look. Past any of them never say «nothing else» or «that is all».
 
 ## Drafts and approval
 
@@ -46,12 +46,12 @@ When the owner asks to tidy Telegram, to cut the noise, or what to archive, mute
 2. Judge each chat by what the answer gives, not by its name alone: `kind`, `archived`, `muted` (`muted_until`; `muted_by_default` is the account's setting for that kind of chat, not the chat's own), `folders`, `unread`, `last_date`, the owner's part (`my_last`, or `never_wrote`), and for a group or a channel `public`, `creator`, `admin`, `members`. Where the posts themselves decide, read a few with `read_chat`.
 3. Propose one move per chat, with a reason in a few words: **archive**, **take out of the archive**, **mute**, **unmute**, **leave**, **keep as it is**, or **move to a folder** — and for a folder: which chats it holds, and whether to mute the whole folder. Chats with people the owner writes to are kept unless he says otherwise.
 4. The owner says yes to exactly that list, by name. A changed list needs a new yes.
-5. ONE call per kind of change: `archive_chats` (one call into the archive, one out of it), `mute_chats` (chats, or `folder`), `leave_chats`, `edit_folder` (one folder a call).
+5. ONE call per kind of change: `archive_chats` (one call into the archive, one out of it), `mute_chats`, `leave_chats`, `edit_folder` (one folder a call). `mute_chats` gets the ids of the chats the owner approved by name (`chats`); `folder` only when his yes was to the folder itself — «mute the whole folder» — since it takes every chat the folder shows when the call runs, also one that joined after he looked.
 
 What to tell him before the yes:
 
 - An archived chat that is not muted comes back to the main list at its next message: propose the mute with the archive.
-- `mute_chats` with `folder` mutes the chats the folder holds now, one by one; a chat that joins it later is not covered. Report `folder_chats`, `closed_skipped`, `folder_unchecked` and `left_for_next_call`.
+- `mute_chats` with `folder` mutes the chats the folder holds now, one by one; a chat that joins it later is not covered. Report `folder_chats`, `closed_skipped`, `folder_unchecked` and `left_for_next_call` (those chats are in the answer as `not_done`: one more call takes them).
 - Leaving has no undo. Name each chat as public (back by its @username) or private (back only by an invite), and say where he is an admin: he loses that. A private one goes into `invite_only` as well as `chats`. You cannot leave a chat with a person or a bot, or a chat he created, and `leave_chats` takes only chats `overview_chats` showed in the last 48 hours.
 
 After each call report per chat what happened: done, `unchanged`, `failed`, `unknown`, `not_done`, and `stopped_by` when the call stopped. `unknown` is not «not done»: look at the chat with `overview_chats` before proposing it again.

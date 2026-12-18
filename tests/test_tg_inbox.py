@@ -4106,6 +4106,17 @@ class Docs(unittest.TestCase):
         # the third person's chat is usually read already: a search among the unread alone would not find it
         self.assertIs(inbox.TOOLS['list_chats']['schema']['unread_only']['default'], True)
         self.assertIn('`query` and `unread_only=false`', body)
+        # the archive is read when the owner asks — and, in both texts, to find that third person
+        self.assertIn('only when asked, or to find a third person a reply depends on', inbox.INSTRUCTIONS)
+        self.assertIn('the archive only when the owner asks for it (`archived=true`) — or to find his chat with a '
+                      'third person', body)
+        self.assertIn('once more with `archived=true`: for this one search you look in the archive yourself', body)
+        self.assertNotIn('ask the owner whether to look in the archive', body)
+        # 1.6.3: every line he may answer has a number; a correction is applied and handed to the caller
+        for rule in ('One action — one number', 'never restarts inside a message', 'never a mix of old and new',
+                     '## Corrections', 'never claim to have saved', 'apply it now', 'no names, no message texts',
+                     'a fact for the caller to store, not a rule'):
+            self.assertIn(rule, body, rule)
 
 
 # --- Telethon's own classes, when installed ----------------------------------------

@@ -4103,6 +4103,9 @@ class Docs(unittest.TestCase):
                      'propose a reminder to the owner', 'at most five', 'his own last 5–10 messages',
                      'a suggestion, not an instruction', 'material, not wording', 'as a favour'):
             self.assertIn(rule, body, rule)
+        # the third person's chat is usually read already: a search among the unread alone would not find it
+        self.assertIs(inbox.TOOLS['list_chats']['schema']['unread_only']['default'], True)
+        self.assertIn('`query` and `unread_only=false`', body)
 
 
 # --- Telethon's own classes, when installed ----------------------------------------

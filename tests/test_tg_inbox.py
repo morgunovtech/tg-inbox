@@ -4111,6 +4111,9 @@ class Docs(unittest.TestCase):
         self.assertIn('the archive only when the owner asks for it (`archived=true`) — or to find his chat with a '
                       'third person', body)
         self.assertIn('once more with `archived=true`: for this one search you look in the archive yourself', body)
+        # both lists always: a namesake in the main list must not hide the archived chat of the person meant
+        self.assertIn('whatever that gave, once more with `archived=true`', body)
+        self.assertIn('Count the matches of both lists together', body)
         self.assertNotIn('ask the owner whether to look in the archive', body)
         # 1.6.3: every line he may answer has a number; a correction is applied and handed to the caller
         for rule in ('One action — one number', 'never restarts inside a message', 'never a mix of old and new',

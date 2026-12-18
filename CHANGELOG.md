@@ -6,7 +6,7 @@ Texts for the agent again — `agents/tg-triage.md` and one sentence of the serv
 
 - One action — one number: every line of a briefing you may want to answer has a running number — a question, a draft, a proposed fix, «keep as it is», a reminder, a proposed archive, mute or leave — and the numbers neither restart inside a message nor mix with those of an earlier briefing. You answer by number.
 - Corrections: the agent has the tg-inbox tools only and cannot change its own text. When you correct how it works, it applies that at once and ends the briefing with the rule in general words — no names, no message texts — for the session that called it to put into the agent's text through a pull request; a fact about one person is handed over the same way. It never says it saved anything.
-- The archive, for one search: the agent looks for your chat with the third person a reply depends on in the archive by itself. The lists of a triage stay the main list, and the archive is otherwise read when you ask; the instructions and the agent now say the same.
+- The archive, for one search: the agent looks for your chat with the third person a reply depends on in the archive by itself — always in both lists, so that a namesake in the main list does not hide an archived chat. The lists of a triage stay the main list, and the archive is otherwise read when you ask; the instructions and the agent now say the same.
 
 ## 1.6.2 — 2026-12-18
 

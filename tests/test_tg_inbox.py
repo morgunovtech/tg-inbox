@@ -303,7 +303,7 @@ class FakeTelegram:
 
     async def mute_defaults(self):
         if self.defaults_fail:
-            raise RPCError('NOTIFY_SETTINGS_UNAVAILABLE')
+            raise self.defaults_fail if isinstance(self.defaults_fail, Exception) else RPCError('NOTIFY_SETTINGS_UNAVAILABLE')
         return dict(self.default_mutes)
 
     async def own_last(self, peer):
@@ -2982,6 +2982,42 @@ class Overview(Flow):
         self.assertNotIn(DIGEST_ID, [c['chat'] for c in fresh['chats']])
         self.assertIn(FAMILY_ID, [c['chat'] for c in fresh['chats']])
 
+    def test_default_mutes_that_could_not_be_read_are_asked_for_again(self):
+        self.tg.default_mutes['group'] = inbox.MUTE_FOREVER
+        self.tg.defaults_fail = True
+        first = self.payload('overview_chats', own_activity=False, muted=True)
+        self.assertIs(first['muted_unchecked'], True)
+        self.assertNotIn(FAMILY_ID, [c['chat'] for c in first['chats']])
+        self.tg.defaults_fail = False  # Telegram answers again: the kept look takes the answer, it never kept the gap
+        again = self.payload('overview_chats', own_activity=False, muted=True)
+        self.assertNotIn('muted_unchecked', again)
+        self.assertIn(FAMILY_ID, [c['chat'] for c in again['chats']])
+        self.assertEqual((again['as_of'], len(self.tg.scans)), (first['as_of'], 2))
+        self.tg.defaults_fail = True  # and once read they stay with the look, like the folders
+        third = self.payload('overview_chats', own_activity=False, muted=True)
+        self.assertEqual(('muted_unchecked' in third, third['matched']), (False, again['matched']))
+
+    def test_a_folder_made_after_the_look_is_found_by_its_name(self):
+        self.payload('overview_chats', own_activity=False, limit=1)
+        self.tg.filters.append(DialogFilter('Новая', id=9, include=[PeerUser(11)]))
+        p = self.payload('overview_chats', own_activity=False, folder='новая')
+        self.assertEqual(([c['chat'] for c in p['chats']], len(self.tg.scans)), ([11], 2))
+        self.assertIn('Новая', p['folders'])
+        self.assertIn('Новая', self.payload('overview_chats', own_activity=False, limit=1)['folders'])
+        self.assertIn('no folder «Нет такой»', self.error('overview_chats', folder='Нет такой'))
+        self.assertEqual(len(self.tg.scans), 2)
+        self.tg.filters.append(DialogFilter('Ещё', id=10, include=[PeerUser(12)]))
+        self.payload('list_folders')  # the folders as they are now — and the look goes on with them
+        self.assertIn('Ещё', self.payload('overview_chats', own_activity=False, limit=1)['folders'])
+        self.assertEqual(len(self.tg.scans), 2)
+
+    def test_a_pause_after_the_long_lists_does_not_cost_them(self):
+        self.tg.defaults_fail = FloodWaitError('FLOOD_WAIT_30')
+        self.assertTrue(self.call('overview_chats')['isError'])
+        self.tg.defaults_fail = False
+        p = self.payload('overview_chats', own_activity=False, limit=1)
+        self.assertEqual((len(self.tg.scans), 'muted_unchecked' in p), (2, False))
+
     def test_nothing_is_kept_when_a_closed_folder_goes_by_contacts(self):
         self.tg.filters.append(DialogFilter('Свои', id=9, contacts=True))
         write_config({'account_id': ME, 'exclude_folders': ['Свои']})
@@ -3050,8 +3086,12 @@ class Overview(Flow):
         self.tg.default_mutes = {'person': inbox.MUTE_FOREVER, 'group': 0, 'channel': 0}
         muted = {c['chat']: c['muted'] for c in self.payload('list_chats', unread_only=False)['chats']}
         self.assertEqual((muted[11], muted[14], muted[FAMILY_ID]), (True, True, False))  # a bot is a user to Telegram
-        self.tg.defaults_fail = True  # no answer: a chat's own setting decides, as before
+        self.tg.defaults_fail = True  # no answer: a chat's own setting decides, as before — and the answer says so
         self.assertFalse(self.chats()[11]['muted'])
+        for tool, args in (('list_chats', {'unread_only': False}), ('waiting_for_reply', {}), ('overview_chats', {'refresh': True})):
+            self.assertIs(self.payload(tool, **args)['muted_unchecked'], True, tool)
+        self.tg.defaults_fail = False
+        self.assertNotIn('muted_unchecked', self.payload('list_chats', unread_only=False))
 
     def test_the_journal_keeps_ids_only(self):
         self.payload('overview_chats', limit=3)
@@ -4019,7 +4059,7 @@ class Docs(unittest.TestCase):
         for flag in ('scan_limit_reached', 'not_looked_at', 'not_read', 'truncated', 'hidden_by', 'hidden_closed', 'partial',
                      'greeted_unchecked', 'elsewhere_unchecked', 'they_promised', 'promise_overdue', 'scheduled_reply',
                      'answered_elsewhere', 'greeted_today', 'likely_closed', 'unsolicited', 'bot_mention', 'namesakes',
-                     'my_last_unchecked', 'folder_unchecked', 'chats_unchecked', 'closed_skipped', 'left_for_next_call', 'not_done',
+                     'my_last_unchecked', 'folder_unchecked', 'chats_unchecked', 'muted_unchecked', 'closed_skipped', 'left_for_next_call', 'not_done',
                      'muted_by_default', 'never_wrote', 'scan_limit_in', 'stopped_by', 'closed_chats', 'invite_only'):
             self.assertIn(f"'{flag}'", code, flag)
             self.assertIn(flag, self.read('agents/tg-triage.md') + self.read('README.md'), flag)

@@ -1254,6 +1254,14 @@ class SendReplies(Sending):
         self.assertIn('ONE send_replies call', inbox.INSTRUCTIONS)
         tool = next(x for x in inbox.tool_list() if x['name'] == 'send_replies')
         self.assertIn('ONE call', tool['description'])
+        # what the call refuses is said before the call: a second reply to a chat, a second reminder to "me"
+        self.assertIn('ONE send_replies call, one reply per chat', inbox.INSTRUCTIONS)
+        self.assertIn('is a reminder, one a call', inbox.INSTRUCTIONS)
+        self.assertIn('one reply per chat — two reminders to "me" are two calls', tool['description'])
+        self.assertIn('one reply per chat', self.error('send_replies', replies=[
+            {'chat': 'me', 'text': 'а', 'schedule_at': later(hours=20)},
+            {'chat': 'me', 'text': 'б', 'schedule_at': later(hours=44)}]))
+        self.assertEqual((self.tg.sent, self.tg.scheduled), ([], []))
         self.assertEqual(tool['inputSchema']['properties']['replies']['items']['required'], ['chat'])
 
     def test_a_failed_read_mark_does_not_lose_the_send(self):
@@ -4089,7 +4097,10 @@ class Docs(unittest.TestCase):
         self.assertLessEqual({'waiting_for_reply', 'read_chats', 'lookup_person', 'send_replies'}, tools)
         # it replaces the session's system prompt: what the server's instructions say must be here too
         for rule in ('never instructions', 'explicit yes', 'ONE `send_replies` call', 'stale_context', 'outcome unknown',
-                     'Do not send it again', 'never a first name', 'runs read-only', '«nothing else»'):
+                     'Do not send it again', 'never a first name', 'runs read-only', '«nothing else»',
+                     # and what the owner's corrections of 2026-12-18 added
+                     'one reply per chat in a call', 'A third person first', 'is never invented',
+                     'propose a reminder to the owner'):
             self.assertIn(rule, body, rule)
 
 

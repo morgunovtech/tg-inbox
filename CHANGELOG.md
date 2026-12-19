@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.4 — 2026-12-19
+
+Two holes in what is shown as other people's words, found by a review. Nothing to do on update.
+
+- `waiting_for_reply` listed the owner's last message as «your promise is overdue» when it was forwarded from a closed chat: the text was withheld, but its wording still made the promise, and `promised` quoted a word of it. A withheld message promises nothing now, as it already did for `my_last`.
+- `get_media` returned the file's type (`mime`) as the sender's client named it, uncleaned. It is cleaned like a name now, and the note that comes with every answer names all the fields other people wrote: `chat_name`, `sender_username`, `media` (a file's name) and `mime` joined it.
+
 ## 1.6.3 — 2026-12-18
 
 Texts for the agent again — `agents/tg-triage.md` and one sentence of the server's instructions; no tool behaves differently. On update: copy `agents/tg-triage.md` again if you use it. This version also holds the three corrections to the agent's text that were merged after the 1.6.2 tag: the repeat question to a silent third person is the one draft into a chat that waits on them, a reminder for a promise whose day has passed is set for the next working day, and the third person's chat is searched among all chats, not the unread.

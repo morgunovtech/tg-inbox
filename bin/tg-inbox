@@ -98,7 +98,7 @@ import unicodedata
 import zoneinfo
 from pathlib import Path
 
-VERSION = '1.6.4'
+VERSION = '1.6.5'
 PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 
 DIALOG_SCAN = 500      # dialogs looked through per list

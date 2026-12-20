@@ -22,7 +22,7 @@ What Claude reads — the texts of the chats it opens — goes to the model behi
 | Tool | What it does | Changes anything in Telegram? |
 |---|---|---|
 | `list_chats` | chats with unread counts, folders, mute state; the main list, or the archive with `archived=true` | no |
-| `overview_chats` | every chat of the account in one list — the main list, the archive, channels — for deciding what to tidy, without a message text: kind, `archived`, `muted` (`muted_until`, or `muted_by_default` when it is the account's setting for that kind of chat), folders, unread, the last message's date, your own part (`my_last` or `never_wrote`), and for a group or a channel `public`, `creator`, `admin`, `members`. Filters (`archived`, `kinds`, `muted`, `folder`, `query`, `quiet_days`), `sort`, pages; `totals` counts the whole account. The account is read once and kept in the server's memory for 10 minutes, with its folders, so the pages are one list and a filter gives the same chats on each (`as_of`; `refresh=true` reads it again) | no |
+| `overview_chats` | every chat of the account in one list — the main list, the archive, channels — for deciding what to tidy, without a message text: kind, `archived`, `muted` (`muted_until`, or `muted_by_default` when it is the account's setting for that kind of chat), folders, unread, the last message's date, your own part (`my_last` or `never_wrote`), and for a group or a channel `public`, `creator`, `admin`, `members`. Filters (`archived`, `kinds`, `muted`, `folder`, `query`, `quiet_days`), `sort`, pages; `totals` counts the whole account; `own_activity=false` skips your own part for a faster first pass. The account is read once and kept in the server's memory for 10 minutes, with its folders, so the pages are one list and a filter gives the same chats on each (`as_of`; `refresh=true` reads it again) | no |
 | `waiting_for_reply` | chats where the last word is not yours, short by default: your own last message, overdue promises (also where your promise is the last word, up to 60 days back), their promises (`they_promised`), group mentions, `answered_elsewhere` (you wrote after their message in a group you share where they write too), `scheduled_reply` (a text you scheduled there still waits), `namesakes` (people with one first name), noise flags (`likely_closed`, `unsolicited`, `bot_mention`; `hide_closed=true` hides them and says how many of each in `hidden_by`, never an overdue promise); `archived=true` looks through the archive instead | no |
 | `read_chat` | messages of one chat — a person, a bot, a group, a channel, in the main list or the archive; for a person also `greeted_today` (hellos already said today) and `answered_elsewhere`; `promises` (messages that read like a promise, yours and theirs, with the time each is due) and `scheduled` (your texts waiting in the chat's scheduled list) | no — no read receipts |
 | `read_chats` | the latest messages of up to 20 chats in one call, over one connection, with `namesakes`; chats that did not fit are named in `not_read` | no — no read receipts |
@@ -62,6 +62,7 @@ What Claude reads — the texts of the chats it opens — goes to the model behi
    TG_API_ID=…
    TG_API_HASH=…
    ```
+   `TG_API_ID` and `TG_API_HASH` set in the server's environment take the place of the file's.
 2. Point the config at it — `~/.config/tg-inbox/config.json`:
    ```json
    {"credentials_file": "~/.config/tg-inbox/telegram.env", "exclude": []}
@@ -93,7 +94,7 @@ What Claude reads — the texts of the chats it opens — goes to the model behi
    ```bash
    bin/tg-inbox doctor
    ```
-   It looks at the config, the credentials, the session file, the file modes and the `permissions.ask` rules in `~/.claude/settings.json`, and names each one that is missing. It reads that one settings file: what a running Claude Code applies (project and managed settings, hooks) it cannot see.
+   It looks at `uv`, the config, the credentials, the session file and its lock, the file modes, the journal and the `permissions.ask` rules in `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR/settings.json` when that is set), and names each one that is missing. It reads that one settings file: what a running Claude Code applies (project and managed settings, hooks) it cannot see.
 6. Start a new Claude Code session and ask: «what do I need to answer in Telegram?» — in any language.
 
 `bin/tg-inbox logout` ends the session on Telegram's side and deletes its file.

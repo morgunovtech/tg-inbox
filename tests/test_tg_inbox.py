@@ -4134,13 +4134,16 @@ class Docs(unittest.TestCase):
         self.assertIn('only when asked, or to find a third person a reply depends on', inbox.INSTRUCTIONS)
         self.assertIn('the archive only when the owner asks for it (`archived=true`) — or to find his chat with a '
                       'third person', body)
-        self.assertIn('once more with `archived=true`: for this one search you look in the archive yourself', body)
+        self.assertIn('first with `archived=true`: for this one search you look in the archive yourself', body)
         # both lists always: a namesake in the main list must not hide the archived chat of the person meant
-        self.assertIn('whatever that gave, once more with `archived=true`', body)
+        # the archive first: a new message takes a chat out of it between the two calls
+        self.assertIn('and then, whatever that gave, in the main list', body)
         self.assertIn('Count the matches of both lists together, each id (`chat`) once', body)
         # a group with the name in its title is not the person, and one match of a cut search is no proof
         self.assertIn('Only chats with `kind` «person» are matches', body)
         self.assertIn('(`scan_limit_reached` in either answer, or `matched` above `shown`) proves nothing', body)
+        # list_chats does not tell that it left closed chats out: the owner must see whose chat was taken
+        self.assertIn('names whose chat you read', body)
         self.assertNotIn('ask the owner whether to look in the archive', body)
         # 1.6.3: every line he may answer has a number; a correction is applied and handed to the caller
         for rule in ('One action — one number', 'never restarts inside a message', 'never a mix of old and new',

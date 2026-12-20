@@ -4,7 +4,7 @@
 
 The agent's text only — `agents/tg-triage.md`; no tool behaves differently. On update: copy `agents/tg-triage.md` again if you use it.
 
-- The search for the chat of a third person a reply depends on is stricter: only chats with people count as matches, not a group or a bot that carries the name; a chat found in both the main list and the archive is one person, not two namesakes; and when the search did not see every chat, a single match is not taken for the person — the agent asks you.
+- The search for the chat of a third person a reply depends on is stricter: only chats with people count as matches, not a group or a bot that carries the name; a chat found in both the main list and the archive is one person, not two namesakes; the archive is searched first, so that a chat a new message brings back from it meanwhile is not missed; and when a list was cut short, a single match is not taken for the person — the agent asks you. Chats you closed to the server are in no search, so the agent always names whose chat it read.
 
 ## 1.6.4 — 2026-12-19
 

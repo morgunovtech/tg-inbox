@@ -4137,7 +4137,10 @@ class Docs(unittest.TestCase):
         self.assertIn('once more with `archived=true`: for this one search you look in the archive yourself', body)
         # both lists always: a namesake in the main list must not hide the archived chat of the person meant
         self.assertIn('whatever that gave, once more with `archived=true`', body)
-        self.assertIn('Count the matches of both lists together', body)
+        self.assertIn('Count the matches of both lists together, each id (`chat`) once', body)
+        # a group with the name in its title is not the person, and one match of a cut search is no proof
+        self.assertIn('Only chats with `kind` «person» are matches', body)
+        self.assertIn('(`scan_limit_reached` in either answer, or `matched` above `shown`) proves nothing', body)
         self.assertNotIn('ask the owner whether to look in the archive', body)
         # 1.6.3: every line he may answer has a number; a correction is applied and handed to the caller
         for rule in ('One action — one number', 'never restarts inside a message', 'never a mix of old and new',

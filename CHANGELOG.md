@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.5 — 2026-12-20
+
+The agent's text only — `agents/tg-triage.md`; no tool behaves differently. On update: copy `agents/tg-triage.md` again if you use it.
+
+- The search for the chat of a third person a reply depends on is stricter: only chats with people count as matches, not a group or a bot that carries the name; a chat found in both the main list and the archive is one person, not two namesakes; and when the search did not see every chat, a single match is not taken for the person — the agent asks you.
+
 ## 1.6.4 — 2026-12-19
 
 Two holes in what is shown as other people's words, found by a review. Nothing to do on update.

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.10.0 — 2026-12-21
+
+Your own reactions. A triage proposed reactions that were on the messages already, and the first of them stopped the whole call: the approved replies after it did not go. Nothing to do on update; copy `agents/tg-triage.md` again if you use it.
+
+- `send_replies`: a reaction you have already put on that message is no longer a failure. The answer says `reaction_unchanged` for that chat, its text goes if it has one, the chat is marked read up to `seen_up_to`, and the rest of the call goes on. The hourly limit does not count it, since nothing left; the journal notes it as `unchanged`.
+- `read_chat`, `read_chats`, `waiting_for_reply`, `list_chats` and `search_messages` show `my_reaction` on a message you have reacted to: the emoji, several of them in your order, or `custom emoji`. Other people's reactions are not shown. `my_reaction_unchecked` says that Telegram's answer did not tell which reaction is yours.
+- The agent: a reaction that is there is not proposed again.
+
 ## 1.9.0 — 2026-12-21
 
 Contacts can be renamed. «Alex» among five others becomes «Alex Marsh, Company, Position» — in your account only: the person is not told and their profile does not change. On update: add `mcp__tg-inbox__rename_contacts` to `permissions.ask` in `~/.claude/settings.json` (`bin/tg-inbox doctor` says whether it is there), and copy `agents/tg-triage.md` again if you use it.

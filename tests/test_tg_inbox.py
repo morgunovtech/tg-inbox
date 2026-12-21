@@ -987,7 +987,7 @@ class SecondLook(Base):
         self.assertNotIn('shown_again', self.look())  # the edit is shown now
         del self.tg.histories[11][-2]
         p = self.look()
-        self.assertEqual((self.ids(p), p['shown_again'], p['more_before']), ([100, 101, 102, 103, 105], {'deleted': 1}, 100))
+        self.assertEqual((self.ids(p), p['shown_again'], p['more_before']), ([101, 102, 103, 105], {'deleted': 1}, 101))
 
     def test_more_new_than_a_page_is_a_page_that_says_so(self):
         self.arrives(*range(106, 112))
@@ -1038,6 +1038,23 @@ class SecondLook(Base):
         self.tg._dialog(11).dialog.read_inbox_max_id = 91
         p = self.look(new_only=False, unread=True)
         self.assertEqual(self.ids(p), [92, 93, 94, 95, 96])
+        self.assertEqual(self.look()['messages'], [])
+
+    def test_older_messages_do_not_push_a_change_out(self):
+        for m in self.tg.histories[11]:
+            m.message = 'о' * 900
+        inbox.SHOWN.clear()
+        with mock.patch.object(inbox, 'BATCH_CHARS', inbox.PAGE_OVERHEAD + 3400):
+            self.assertEqual(self.ids(self.look(limit=15)), [103, 104, 105])  # all that fits
+            self.tg.histories[11][-1].edit_date = dt.datetime.now(dt.UTC)
+            p = self.look(limit=15)
+            self.assertEqual((self.ids(p), p['shown_again']), ([103, 104, 105], {'edited': [105]}))
+            self.assertEqual(self.look(limit=15)['messages'], [])
+
+    def test_everything_shown_deleted_shows_the_latest_there_are(self):
+        del self.tg.histories[11][-5:]
+        p = self.look()
+        self.assertEqual((self.ids(p), p['shown_again']), ([96, 97, 98, 99, 100], {'deleted': 5}))
         self.assertEqual(self.look()['messages'], [])
 
     def test_a_change_is_in_the_page_even_when_the_rest_does_not_fit(self):

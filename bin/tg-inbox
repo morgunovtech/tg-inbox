@@ -2501,7 +2501,7 @@ async def t_read_chat(ctx: Ctx, chat, limit: int = 30, before_id: int | None = N
     if kept:
         msgs = [m for m in fetched if m.id > before[1]]
     elif changed:  # everything shown before, once more: the change is in it
-        msgs = [m for m in fetched if m.id >= min(before[0], fetched[-limit:][0].id)] if fetched else []
+        msgs = [m for m in fetched if m.id >= before[0]] or fetched[-limit:]  # nothing older takes its place
     else:
         msgs = fetched if forward is not None else fetched[-limit:]
     out = [describe(m, cid, entities, ctx.me, ctx.config, read_up_to) for m in msgs]

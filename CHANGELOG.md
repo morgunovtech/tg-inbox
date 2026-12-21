@@ -4,7 +4,7 @@
 
 Birthdays. Telegram shows that a contact has a birthday today; the triage now sees it too, so a draft to that person can open with a greeting. Nothing to do on update; copy `agents/tg-triage.md` again if you use it.
 
-- `waiting_for_reply` answers with `birthdays_today`: the contacts whose birthday is today by your day (`timezone`), whether they wait for you or not. It is one request for all contacts, and only birthdays people show you are in it. Closed chats and folders stay out. With `archived=true` it is not asked again.
+- `waiting_for_reply` answers with `birthdays_today`: the contacts whose birthday is today by your day (`timezone`), whether they wait for you or not. It is one request for all contacts, and one more on a day when somebody has a birthday, to see whose chat is in the archive. Only birthdays people show you are in it. Closed chats and folders stay out; someone whose chat is in the archive is named only with `archived=true`, like everything else there.
 - `lookup_person` shows the `birthday` of a person who lets you see it — day, month, and the year if they gave it — and `birthday_today`.
 - When Telegram asks to wait or refuses, the rest of the answer comes as usual and says `birthdays_unchecked` or `birthday_unchecked`.
 - 29 February is kept on 1 March in a year without one.

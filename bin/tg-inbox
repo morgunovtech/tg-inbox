@@ -2161,23 +2161,25 @@ def birthday_is(b, today: dt.date) -> bool:
     return (day, month) == (today.day, today.month)
 
 
-async def birthdays_today(ctx: Ctx) -> dict:
-    """The contacts whose birthday is today where the owner lives, without closed chats; when
-    Telegram did not say — a wait, a refusal — birthdays_unchecked, and the triage goes on."""
+async def birthdays_today(ctx: Ctx, archived: bool) -> dict:
+    """The contacts whose birthday is today where the owner lives, without closed chats: those of
+    the main list and those with no chat yet, or with `archived` those of the archive. When Telegram
+    did not say — a wait, a refusal — birthdays_unchecked, and the triage goes on."""
+    today = local_day(dt.datetime.now(dt.UTC), ctx.tz)
     try:
         found, people = await ctx.tg.birthdays()
+        born = [people[i] for i, birthday in found if birthday_is(birthday, today) and i in people
+                and closed(people[i], ctx.me, ctx.config) is None]
+        in_the_archive, unchecked = await ctx.tg.archived(born) if born else (set(), set())
     except Fail:
         raise
     except Exception as e:  # noqa: BLE001 — the list without birthdays beats no list
         print(f'tg-inbox: the birthdays could not be read ({type(e).__name__})', file=sys.stderr)
         return {'birthdays_unchecked': True}
-    today, out = local_day(dt.datetime.now(dt.UTC), ctx.tz), []
-    for i, birthday in found:
-        e = people.get(i)
-        if birthday_is(birthday, today) and closed(e, ctx.me, ctx.config) is None:
-            out.append({'chat': i, 'name': display_name(e), **({'username': '@' + e.username} if username_of(e) else {})})
+    out = [{'chat': pid(e), 'name': display_name(e), **({'username': '@' + e.username} if username_of(e) else {})}
+           for e in born if pid(e) not in unchecked and (pid(e) in in_the_archive) == archived]
     ctx.chats += [b['chat'] for b in out]
-    return {'birthdays_today': out} if out else {}
+    return {**({'birthdays_today': out} if out else {}), **({'birthdays_unchecked': True} if unchecked else {})}
 
 
 def greeted(msgs, now: dt.datetime, tz=None) -> bool:
@@ -2444,7 +2446,7 @@ async def t_waiting_for_reply(ctx: Ctx, days: int = 14, limit: int = 30, compact
     """People whose message is the last one, and groups with an unread mention
     or reply to the owner. Read or not: a read but unanswered chat waits too."""
     dialogs, rules = await visible_dialogs(ctx, archived)
-    birthdays = {} if archived else await birthdays_today(ctx)  # all contacts: the archive's look need not ask again
+    birthdays = await birthdays_today(ctx, archived)
     now = dt.datetime.now(dt.UTC)
     cutoff = now - dt.timedelta(days=days)
     promise_cutoff = now - dt.timedelta(days=max(days, PROMISE_DAYS))  # a forgotten promise is an old one
@@ -3644,8 +3646,8 @@ TOOLS = {
                        'people), they_promised (their last word promises something: the next move is theirs; '
                        'their_promise_due when it is due), scheduled_reply (a text tg-inbox scheduled there still '
                        'waits). The owner\'s overdue promise is listed for '
-                       f'{PROMISE_DAYS} days. birthdays_today: contacts whose birthday is today, waiting or not '
-                       '(birthdays_unchecked: Telegram did not say; not asked with archived=true). hide_closed '
+                       f'{PROMISE_DAYS} days. birthdays_today: contacts whose birthday is today, waiting or not; '
+                       'one in the archive only with archived=true (birthdays_unchecked: Telegram did not say). hide_closed '
                        'leaves out likely_closed, unsolicited and bot_mention — counted in hidden_by, an unsolicited '
                        'one may still be an invitation — never an overdue promise. '
                        'scan_limit_reached: only the newest chats were looked through; not_looked_at: waiting chats '

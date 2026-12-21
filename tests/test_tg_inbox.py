@@ -2182,11 +2182,27 @@ class Birthdays(Base):
         self.assertIn(41, self.journal()[-1]['chats'])  # shown, so journaled: the id alone
         self.assertNotIn('Вера', inbox.audit_path().read_text('utf8'))
 
-    def test_no_birthday_no_field_and_the_archive_does_not_ask(self):
+    def test_no_birthday_no_field(self):
         self.assertNotIn('birthdays_today', self.payload('waiting_for_reply'))
-        self.tg.birthday_list = [(ANNA, born(self.TODAY))]
-        self.assertNotIn('birthdays_today', self.payload('waiting_for_reply', archived=True))
-        self.assertEqual(self.tg.birthday_calls, 1)
+
+    def test_a_birthday_in_the_archive_is_named_only_when_the_archive_is_asked_for(self):
+        self.tg.birthday_list = [(ANNA, born(self.TODAY)), (self.quiet, born(self.TODAY))]
+        self.tg.archived_groups = {41}
+        self.assertEqual([b['chat'] for b in self.payload('waiting_for_reply')['birthdays_today']], [11])
+        self.assertNotIn(41, self.journal()[-1]['chats'])
+        p = self.payload('waiting_for_reply', archived=True)
+        self.assertEqual([b['chat'] for b in p['birthdays_today']], [41])
+
+    def test_a_place_that_cannot_be_checked_is_said_not_shown(self):
+        self.tg.birthday_list = [(ANNA, born(self.TODAY)), (self.quiet, born(self.TODAY))]
+        self.tg.unchecked_groups = {41}
+        p = self.payload('waiting_for_reply')
+        self.assertEqual([b['chat'] for b in p['birthdays_today']], [11])
+        self.assertTrue(p['birthdays_unchecked'])
+        with mock.patch.object(self.tg, 'archived', side_effect=FloodWaitError('wait')):
+            p = self.payload('waiting_for_reply')
+        self.assertTrue(p['birthdays_unchecked'])
+        self.assertNotIn('birthdays_today', p)
 
     def test_a_closed_chat_has_no_birthday(self):
         self.tg.birthday_list = [(ANNA, born(self.TODAY)), (self.quiet, born(self.TODAY))]

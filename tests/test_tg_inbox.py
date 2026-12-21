@@ -1035,6 +1035,21 @@ class SecondLook(Base):
     def test_an_older_page_does_not_move_the_mark_back(self):
         self.payload('read_chat', chat=11, before_id=101, limit=5)
         self.assertEqual(self.look()['messages'], [])
+        self.tg._dialog(11).dialog.read_inbox_max_id = 91
+        p = self.look(new_only=False, unread=True)
+        self.assertEqual(self.ids(p), [92, 93, 94, 95, 96])
+        self.assertEqual(self.look()['messages'], [])
+
+    def test_a_change_is_in_the_page_even_when_the_rest_does_not_fit(self):
+        self.tg.histories[11][-5].edit_date = dt.datetime.now(dt.UTC)  # 101, the oldest shown
+        self.arrives(106)
+        self.tg.histories[11][-1].message = 'о' * 3000
+        with mock.patch.object(inbox, 'BATCH_CHARS', inbox.PAGE_OVERHEAD + 3000):
+            p = self.look()
+            self.assertEqual((self.ids(p), p['shown_again'], p['truncated'], p['more_after']),
+                             ([101, 102, 103, 104, 105], {'edited': [101]}, True, 105))
+            self.assertIn('newer than #105', self.error('send_replies', **self.reply(105)))
+            self.assertEqual(self.ids(self.look()), [106])
 
     def test_a_chat_not_shown_here_is_read_as_usual(self):
         self.assertEqual(self.ids(self.first), [101, 102, 103, 104, 105])

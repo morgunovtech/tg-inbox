@@ -40,6 +40,9 @@ except ImportError:
 
 ME = 1000
 NOW = dt.datetime.now(dt.UTC).replace(microsecond=0)
+# «today» is the machine's day: here it is past noon at every hour, so that «an hour ago» never falls on yesterday
+os.environ['TZ'] = f'TST{NOW.hour - 12:+d}'
+time.tzset()
 BOT_TOKEN = '123456789:AAHfakefakefakefakefakefakefakefake12'
 
 
@@ -282,6 +285,8 @@ class FakeTelegram:
         self.renamable, self.renamed, self.rename_fails, self.rename_answers = None, [], {}, {}
         self.story_list, self.story_cut, self.hidden_ids = [], False, set()  # [(User or Channel, how many stories)]
         self.stories_refused = set()  # Telegram answers no, with no error
+        self.saved_list, self.clearable, self.cleared, self.clear_fails, self.undeletable = [], frozenset(), [], None, set()
+        self.look_fails, self.saved_names, self.saved_empty = None, {}, set()
         self.birthday_list, self.birthday_calls, self.birthdays_fail = [], 0, None  # [(User, birthday)]
 
     @contextlib.contextmanager
@@ -305,6 +310,31 @@ class FakeTelegram:
         if msg_id in self.fix_fails:
             raise self.fix_fails[msg_id]
         self.fixed.append((peer, msg_id, text))
+
+    async def saved(self, limit, before_id):
+        msgs = [m for m in self.saved_list if not before_id or m.id < before_id]
+        page = msgs[-limit:]
+        return ([m for m in page if m.id not in self.saved_empty],
+                {-1000000000600: NEWS, 93372553: FATHER, 11: ANNA, **self.saved_names}, len(self.saved_list),
+                page[0].id if len(page) >= limit else None)
+
+    async def saved_by_ids(self, ids):
+        return await self.messages_by_id(ids), {-1000000000600: NEWS, 93372553: FATHER, 11: ANNA, **self.saved_names}
+
+    @contextlib.contextmanager
+    def clearing(self, ids):
+        self.clearable = frozenset(ids)
+        try:
+            yield
+        finally:
+            self.clearable = frozenset()
+
+    async def clear(self, ids):
+        assert set(ids) <= self.clearable, 'only inside clearing() of these very messages'
+        if self.clear_fails:
+            raise self.clear_fails
+        self.cleared.append(list(ids))
+        self.saved_list = [m for m in self.saved_list if m.id not in ids or m.id in self.undeletable]
 
     async def edit(self, peer, msg_id, text):
         await self._fix(peer, msg_id, text)
@@ -449,7 +479,10 @@ class FakeTelegram:
 
     async def messages_by_id(self, ids):
         self.by_id_calls.append(list(ids))
-        return {i: self.by_id[i] for i in ids if i in self.by_id}
+        if self.look_fails and self.cleared:
+            raise self.look_fails
+        there = {**self.by_id, **{m.id: m for m in self.saved_list}}
+        return {i: there[i] for i in ids if i in there}
 
     async def common_chats(self, peer):
         chats = self.common.get(peer, [])
@@ -726,6 +759,28 @@ class Guard(unittest.TestCase):
                 request.id = 6 if 'Edit' in name else [5, 6]
                 with self.assertRaises(inbox.Fail):
                     self.run_call(request)
+
+    def test_a_saved_message_is_deleted_only_when_it_was_checked(self):
+        delete = fake_request('messages', 'DeleteMessagesRequest')
+        delete.id = [5, 6]
+        with self.account.writing(), self.assertRaises(inbox.Fail):
+            self.run_call(delete)
+        with self.account.clearing([5]), self.assertRaises(inbox.Fail):
+            self.run_call(delete)
+        with self.account.clearing([5, 6]):
+            self.assertEqual(self.run_call(delete), 'ok')
+            for name in ('messages.EditMessageRequest', 'channels.DeleteMessagesRequest'):  # deleting there, nothing else
+                other = fake_request(*name.split('.'))
+                other.id = 5 if 'Edit' in name else [5]
+                with self.assertRaises(inbox.Fail):
+                    self.run_call(other)
+            for ids in ([], None):
+                delete.id = ids
+                with self.assertRaises(inbox.Fail):
+                    self.run_call(delete)
+        delete.id = [5]
+        with self.assertRaises(inbox.Fail):
+            self.run_call(delete)
 
     def test_reads_pass(self):
         for name in inbox.READ_REQUESTS:
@@ -2530,6 +2585,371 @@ class MediaGuard(Guard):
 # --- MCP ---------------------------------------------------------------------------
 
 
+class MessageEntityTextUrl:
+    def __init__(self, offset, length, url):
+        self.offset, self.length, self.url = offset, length, url
+
+
+class MessageMediaWebPage:
+    def __init__(self, url, title=None, description=None):
+        self.webpage = SimpleNamespace(url=url, title=title, description=description)
+
+
+class MessageMediaVenue:
+    def __init__(self, lat, long, title, address):
+        self.geo, self.title, self.address = SimpleNamespace(lat=lat, long=long), title, address
+
+
+class MessageMediaContact:
+    pass
+
+
+class ChannelForbidden:
+    def __init__(self, id, title):
+        self.id, self.title = id, title
+
+
+def note(id, text='', **kw):
+    return Msg(id, text, peer=PeerUser(ME), **kw)
+
+
+def button(text, **kind):
+    return SimpleNamespace(text=text, type=SimpleNamespace(**kind))
+
+
+def saved_from(peer, from_id=None, from_name=None):
+    fwd = Fwd(from_id, from_name)
+    fwd.saved_from_peer = peer
+    return fwd
+
+
+def answer(**kw):
+    return SimpleNamespace(**{'reply_to_msg_id': 5, **kw})
+
+
+class Saved(Base):
+    """Saved Messages: closed until the config opens them; deleted only as they were shown."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmpdir = Path(self.tmp.name) / 'tmp'
+        self.tmpdir.mkdir()
+        patcher = mock.patch.dict(os.environ, {'TMPDIR': str(self.tmpdir)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        write_config({'account_id': ME, 'saved_messages': True})
+        self.tg.saved_list = [note(700, 'купить лампу'), note(701, 'https://example.com/a'),
+                              note(702, '', media=pdf('Полис.pdf')), note(703, 'книга')]
+
+    def ids(self, payload):
+        return [m['id'] for m in payload['messages']]
+
+    def test_closed_until_the_config_opens_them(self):
+        for doc in ({'account_id': ME}, {'account_id': ME, 'saved_messages': False}):
+            write_config(doc)
+            for name, args in (('read_saved', {}), ('delete_saved', {'message_ids': [700]}),
+                               ('get_media', {'chat': 'me', 'message_id': 702})):
+                said = self.error(name, **args)
+                self.assertIn('Saved Messages are closed', said, name)
+                self.assertIn('only the owner opens them', said, name)
+        self.assertEqual((self.tg.cleared, self.tg.downloads), ([], []))
+
+    def test_open_ones_stay_out_of_every_other_tool(self):
+        self.assertNotIn(ME, [c['chat'] for c in self.payload('list_chats', unread_only=False)['chats']])
+        self.assertNotIn(ME, [c['chat'] for c in self.payload('overview_chats')['chats']])
+        self.assertIn('never shown', self.error('read_chat', chat=ME))
+        self.assertIn('is a chat id', self.error('read_chat', chat='me'))
+        self.assertNotIn('отчёт себе', json.dumps(self.payload('search_messages', query='отчёт'), ensure_ascii=False))
+
+    def test_pages_go_back_from_the_newest(self):
+        p = self.payload('read_saved', limit=2)
+        self.assertEqual((self.ids(p), p['total'], p['more_before']), ([702, 703], 4, 702))
+        p = self.payload('read_saved', limit=2, before_id=702)
+        self.assertEqual(self.ids(p), [700, 701])
+        p = self.payload('read_saved', limit=2, before_id=700)
+        self.assertEqual((p['messages'], p['more_before']), ([], None))
+
+    def test_a_record_holds_what_sorting_needs(self):
+        words = note(710, '🔥 читать тут')
+        words.entities = [MessageEntityTextUrl(3, 6, 'https://example.com/hidden')]  # the emoji is two UTF-16 units
+        words.reply_markup = SimpleNamespace(rows=[SimpleNamespace(buttons=[
+            button('Купить', url='https://example.com/buy'), button('Код', copy_text='SALE'), button('Просто')])])
+        fwd = Fwd(PeerChannel(600))
+        fwd.channel_post = 55
+        news = Channel(600, 'Новости', broadcast=True, username='some_news')
+        post = note(711, 'пост', fwd=fwd, media=MessageMediaWebPage('https://example.com/p', 'Заголовок', 'О чём'))
+        venue = note(712, '', media=MessageMediaVenue(41.3, 69.2, 'Чайхана', 'ул. Примерная, 1'))
+        photo = note(713, '', media=MessageMediaPhoto())
+        photo.grouped_id = 2**60
+        self.tg.saved_list = [words, post, venue, photo, note(714, '', media=pdf('wmid.PFX', 2000))]
+        saved = self.tg.saved
+
+        async def with_news(limit, before_id):
+            msgs, entities, *rest = await saved(limit, before_id)
+            return msgs, {**entities, -1000000000600: news}, *rest
+        self.tg.saved = with_news
+        a, b, c, d, e = self.payload('read_saved')['messages']
+        self.assertEqual(a['links'], [{'text': 'читать', 'url': 'https://example.com/hidden'},
+                                      {'text': 'Купить', 'button': True, 'url': 'https://example.com/buy'},
+                                      {'text': 'Код', 'button': True, 'copy': 'SALE'}])
+        self.assertTrue(a['masked'])  # «Просто» only asks its bot: it is not shown
+        words.reply_markup.rows[0].buttons.pop()
+        self.assertNotIn('masked', self.payload('read_saved')['messages'][0])
+        self.assertNotIn('from', a)
+        self.assertNotIn('sender', a)
+        self.assertEqual(b['preview'], {'url': 'https://example.com/p', 'title': 'Заголовок', 'description': 'О чём'})
+        self.assertEqual((b['forwarded_from'], b['source']), ('Новости', 'https://t.me/some_news/55'))
+        self.assertEqual(c['place'], {'lat': 41.3, 'long': 69.2, 'title': 'Чайхана', 'address': 'ул. Примерная, 1'})
+        self.assertNotIn('masked', c)
+        self.assertEqual(d['album'], str(2**60))
+        self.assertEqual((e['key_file'], e['size']), (True, 2000))
+
+    def test_the_journal_keeps_ids_and_no_text(self):
+        self.payload('read_saved')
+        done = self.journal()[-1]
+        self.assertEqual(done['saved'], {'700': 0, '701': 0, '702': 0, '703': 0})
+        self.assertNotIn('лампу', inbox.audit_path().read_text('utf8'))
+
+    def test_a_file_is_downloaded_and_a_key_is_not(self):
+        p = self.payload('get_media', chat='me', message_id=702)
+        self.assertEqual((Path(p['path']).name, p['name']), (f'{ME}-{ME}-702.pdf', 'Полис.pdf'))
+        self.tg.saved_list += [note(720 + i, '', media=pdf(n)) for i, n in enumerate(('wm.pfx', 'ID.P12', 'k.pem', 'db.kdbx '))]
+        for i in range(720, 724):
+            self.assertIn('never downloaded', self.error('get_media', chat='me', message_id=i))
+        self.tg.by_id[105] = Msg(105, '', peer=PeerUser(11), media=pdf())
+        self.assertIn('not in Saved Messages: #105', self.error('get_media', chat='me', message_id=105))
+        self.assertIn('has no message #999', self.error('get_media', chat='me', message_id=999))
+        self.assertEqual(self.tg.downloads and len(self.tg.downloads), 1)
+
+    def test_what_was_shown_is_deleted_in_one_request(self):
+        self.payload('read_saved')
+        p = self.payload('delete_saved', message_ids=[700, 702, 700])
+        self.assertEqual(p, {'deleted': [700, 702]})
+        self.assertEqual(self.tg.cleared, [[700, 702]])
+        self.assertEqual([m.id for m in self.tg.saved_list], [701, 703])
+        phases = [(e['phase'], e.get('messages')) for e in self.journal() if e['tool'] == 'delete_saved']
+        self.assertEqual(phases, [('start', None), ('intent', [700, 702]), ('applied', [700, 702]), ('done', None)])
+        p = self.payload('delete_saved', message_ids=[700, 701])  # one was deleted before: said, not repeated
+        self.assertEqual(p, {'deleted': [701], 'already_gone': [700]})
+        self.assertEqual(self.tg.cleared[-1], [701])
+
+    def test_nothing_is_deleted_that_was_not_shown(self):
+        self.assertIn('has not shown #700', self.error('delete_saved', message_ids=[700]))
+        self.payload('read_saved', limit=1)
+        self.assertIn('has not shown #702 whole', self.error('delete_saved', message_ids=[703, 702]))
+        with mock.patch.object(inbox.time, 'time', return_value=time.time() + inbox.READ_HOURS * 3600 + 60):
+            self.assertIn('has not shown #703', self.error('delete_saved', message_ids=[703]))
+        self.assertEqual(self.tg.cleared, [])
+
+    def test_a_read_of_another_account_opens_nothing(self):
+        self.payload('read_saved')
+        lines = [{**e, **({'account': 5} if 'account' in e else {})} for e in self.journal()]
+        inbox.audit_path().write_text('\n'.join(json.dumps(e) for e in lines) + '\n', 'utf8')
+        self.assertIn('has not shown #700', self.error('delete_saved', message_ids=[700]))
+
+    def test_a_message_not_shown_whole_is_not_deleted(self):
+        secret, contact = note(730, f'токен {BOT_TOKEN}'), note(731, '', media=MessageMediaContact())
+        closed = note(732, 'код', fwd=Fwd(PeerUser(93372553)))
+        link = note(733, 'сюда')
+        link.entities = [MessageEntityTextUrl(0, 4, f'https://example.com/?t={BOT_TOKEN}')]
+        self.tg.saved_list = [secret, contact, closed, link, note(734, 'обычная')]
+        with mock.patch.object(inbox, '_redact', lambda t: t.replace(BOT_TOKEN, '***')):
+            a, b, c, d, e = self.payload('read_saved')['messages']
+        self.assertEqual((a['masked'], b['masked'], d['masked']), (True, True, True))
+        self.assertIn('withheld', c)
+        self.assertNotIn('masked', e)
+        for i in (730, 731, 732, 733):
+            self.assertIn('the owner deletes in Telegram himself', self.error('delete_saved', message_ids=[i, 734]))
+        self.assertEqual(self.tg.cleared, [])
+
+    def test_what_was_saved_from_a_closed_chat_is_withheld_whoever_wrote_it(self):
+        write_config({'account_id': ME, 'saved_messages': True, 'exclude': [-1000000000500]})
+        family = PeerChannel(500)
+        quoting = note(753, 'позвонить')
+        quoting.reply_to = answer(reply_to_peer_id=family, quote_text='адрес')
+        quoted = note(754, 'позвонить')
+        quoted.reply_to = answer(reply_from=saved_from(family, from_name='Кто-то'), quote_text='адрес')
+        filed = note(755, 'из группы')
+        filed.saved_peer_id = family
+        self.tg.saved_list = [note(750, 'секрет', fwd=saved_from(family, PeerUser(11)), media=pdf('План.pdf')),
+                              note(751, 'секрет', fwd=saved_from(family, from_name='Кто-то')),
+                              note(752, 'моё', fwd=saved_from(family, PeerUser(ME))), quoting, quoted, filed,
+                              note(756, 'открыто', fwd=saved_from(PeerUser(11), PeerUser(11)))]
+        *shut, last = self.payload('read_saved')['messages']
+        for m in shut:
+            self.assertEqual((set(m), m['text']), ({'id', 'date', 'text', 'withheld'}, ''), m['id'])
+        self.assertEqual((last['text'], last['forwarded_from']), ('открыто', 'Анна'))
+        self.assertIn('is withheld', self.error('get_media', chat='me', message_id=750))
+        self.assertEqual(self.tg.downloads, [])
+        self.assertIn('has not shown #750 whole', self.error('delete_saved', message_ids=[750]))
+
+    def test_a_source_nobody_named_stays_closed_while_a_rule_could_close_it(self):
+        far = note(757, 'текст', fwd=saved_from(PeerChannel(777), PeerUser(11)))
+        hidden = note(758, 'аноним', fwd=Fwd(from_name='Кто-то'))
+        hidden.saved_peer_id = PeerUser(inbox.HIDDEN_AUTHOR)
+        self.tg.saved_list = [far, hidden]
+        self.assertEqual([m['text'] for m in self.payload('read_saved')['messages']], ['текст', 'аноним'])
+        write_config({'account_id': ME, 'saved_messages': True, 'exclude': ['@family_chat']})
+        a, b = self.payload('read_saved')['messages']
+        self.assertIn('did not name', a['withheld'])
+        self.assertEqual(b['text'], 'аноним')
+        self.tg.saved_names = {-1000000000777: Channel(777, 'Другие', username='others')}
+        self.assertEqual(self.payload('read_saved')['messages'][0]['text'], 'текст')
+        self.tg.saved_names = {-1000000000777: Channel(777, 'Семья', username='family_chat')}
+        self.assertIn('withheld', self.payload('read_saved')['messages'][0])
+        self.tg.saved_names = {-1000000000777: ChannelForbidden(777, 'Семья')}  # he was put out: no @username any more
+        self.assertIn('did not name', self.payload('read_saved')['messages'][0]['withheld'])
+
+    def test_a_quote_inside_saved_messages_is_as_closed_as_what_it_quotes(self):
+        write_config({'account_id': ME, 'saved_messages': True, 'exclude': [-1000000000500]})
+
+        def quoting(id, of, **kw):
+            m = note(id, 'позвонить', **kw)
+            m.reply_to = answer(reply_to_msg_id=of, quote_text='адрес')
+            return m
+        self.tg.saved_list = [note(780, 'адрес', fwd=saved_from(PeerChannel(500), PeerUser(11))), note(781, 'адрес'),
+                              quoting(782, 780, media=pdf()), quoting(783, 781), quoting(784, 99), quoting(785, 105)]
+        self.tg.by_id[105] = Msg(105, 'адрес', peer=PeerUser(11))  # not a message of Saved Messages
+        for limit in (6, 4):  # the quoted ones on the same page, then on an older one
+            shut, fine, gone, foreign = self.payload('read_saved', limit=limit)['messages'][-4:]
+            self.assertEqual((shut['text'], shut['withheld']), ('', 'it quotes a message of a closed chat'))
+            self.assertNotIn('quote', shut)
+            self.assertEqual((fine['quote'], fine['reply_to'], 'masked' in fine), ('адрес', 781, False))
+            for m in (gone, foreign):
+                self.assertEqual(('quote' in m, m['masked']), (False, True))
+        self.assertIn('is withheld', self.error('get_media', chat='me', message_id=782))
+        self.tg.saved_list.append(quoting(786, 782))  # quotes what was withheld for its own quote
+        m = self.payload('read_saved', limit=1)['messages'][0]
+        self.assertEqual((m['id'], 'quote' in m, m['masked']), (786, False, True))
+        self.tg.saved_list.pop()
+
+        async def broken(ids):
+            raise ConnectionError
+        self.tg.saved_by_ids = broken
+        m = self.payload('read_saved', limit=3)['messages'][0]
+        self.assertEqual((m['id'], 'quote' in m, m['masked']), (783, False, True))
+
+    def test_a_name_that_was_masked_or_cut_makes_the_copy_not_whole(self):
+        def quoting(id, name):
+            m = note(id, 'да')
+            m.reply_to = answer(reply_from=Fwd(from_name=name), quote_text='адрес')
+            return m
+        self.tg.saved_names = {-1000000000778: Channel(778, 'Я' * 300)}
+        self.tg.saved_list = [note(790, 'a', fwd=Fwd(from_name=BOT_TOKEN)), note(791, 'b', fwd=Fwd(PeerChannel(778))),
+                              quoting(792, BOT_TOKEN), note(793, 'c', fwd=Fwd(from_name='Кто-то')), quoting(794, 'Кто-то'),
+                              note(795, media=sticker())]
+        with mock.patch.object(inbox, '_redact', lambda t: t.replace(BOT_TOKEN, '***')):
+            p = self.payload('read_saved')
+        self.assertNotIn(BOT_TOKEN, json.dumps(p))
+        self.assertEqual([m['id'] for m in p['messages'] if m.get('masked')], [790, 791, 792, 795])
+
+    def test_an_empty_message_does_not_end_the_pages(self):
+        self.tg.saved_empty = {702}
+        p = self.payload('read_saved', limit=2)
+        self.assertEqual((self.ids(p), p['more_before']), ([703], 702))
+
+    def test_a_quote_is_shown_and_what_is_not_shown_is_marked(self):
+        def answering(id, **kw):
+            m = note(id, 'позвонить')
+            m.reply_to = answer(**kw)
+            return m
+        self.tg.saved_list = [
+            answering(760, reply_to_peer_id=PeerUser(11), quote_text='ул. Примерная, 1'), answering(761),
+            answering(762, reply_to_peer_id=PeerUser(11)), answering(763, reply_from=Fwd(from_name='Кто-то')),
+            answering(764, quote_text='фото', reply_media=MessageMediaPhoto()), answering(765, story_id=3),
+            note(766, 'богатый'), note(767, '')]
+        self.tg.saved_list[6].rich_message = object()
+        self.tg.saved_list[7].action = object()
+        a, b, *rest = self.payload('read_saved')['messages']
+        self.assertEqual((a['quote'], a['quote_from']), ('ул. Примерная, 1', 'Анна'))
+        self.assertNotIn('reply_to', a)  # an id of Anna's chat
+        self.assertEqual(b['reply_to'], 5)
+        self.assertNotIn('masked', a)
+        self.assertNotIn('masked', b)
+        self.assertEqual([m['id'] for m in rest if m.get('masked')], [762, 763, 764, 765, 766, 767])
+
+    def test_a_secret_masked_or_a_name_cut_anywhere_marks_the_message(self):
+        def with_button(id, *a, **kw):
+            m = note(id, 'пост')
+            m.reply_markup = SimpleNamespace(rows=[SimpleNamespace(buttons=[button(*a, **kw)])])
+            return m
+        address = f'https://example.com/?t={BOT_TOKEN}'
+        quoting = note(774, 'вот')
+        quoting.reply_to = answer(quote_text=BOT_TOKEN)
+        self.tg.saved_list = [
+            with_button(770, 'Войти', url=address), with_button(771, 'Код', copy_text=BOT_TOKEN),
+            with_button(772, BOT_TOKEN, url='https://example.com'),
+            note(773, '', media=MessageMediaWebPage(address)), quoting,
+            note(775, '', media=MessageMediaWebPage('https://example.com', BOT_TOKEN)),
+            note(776, '', media=pdf(f'{BOT_TOKEN}.pdf')), note(777, '', media=pdf('я' * 300 + '.pdf')),
+            note(778, '', media=MessageMediaVenue(1, 2, 'Т' * 300, 'ул.')),
+            note(779, '', media=MessageMediaWebPage('https://example.com', 'Заголовок', 'о' * 600))]
+        with mock.patch.object(inbox, '_redact', lambda t: t.replace(BOT_TOKEN, '***')):
+            p = self.payload('read_saved')
+        self.assertNotIn(BOT_TOKEN, json.dumps(p))
+        self.assertEqual([m['id'] for m in p['messages'] if m.get('masked')], list(range(770, 779)))
+
+    def test_a_page_that_does_not_fit_leaves_the_oldest_for_the_next(self):
+        self.tg.saved_list = [note(740 + i, 'я' * 16000) for i in range(4)]
+        p = self.payload('read_saved')
+        self.assertTrue(p['truncated'])
+        self.assertEqual((self.ids(p), p['more_before']), ([742, 743], 742))
+        self.assertIn('has not shown #741', self.error('delete_saved', message_ids=[741]))
+
+    def test_one_edited_since_stops_the_call(self):
+        self.payload('read_saved')
+        self.tg.saved_list[0].edit_date = NOW
+        self.assertIn('stale_context: #700', self.error('delete_saved', message_ids=[700, 701]))
+        self.assertEqual(self.tg.cleared, [])
+        self.payload('read_saved')
+        self.assertEqual(self.payload('delete_saved', message_ids=[700, 701])['deleted'], [700, 701])
+
+    def test_an_id_of_another_chat_stops_the_call(self):
+        self.payload('read_saved')
+        self.tg.saved_list[0].peer_id = PeerUser(11)  # ids are the account's: this one is a message to Anna
+        self.assertIn('not in Saved Messages: #700', self.error('delete_saved', message_ids=[700, 701]))
+        self.assertEqual(self.tg.cleared, [])
+
+    def test_what_telegram_did_with_the_request_is_said(self):
+        self.payload('read_saved')
+        self.tg.clear_fails = RPCError('MESSAGE_DELETE_FORBIDDEN')
+        self.assertIn('MESSAGE_DELETE_FORBIDDEN. Nothing was deleted', self.error('delete_saved', message_ids=[700]))
+        self.tg.clear_fails = FloodWaitError('FLOOD_WAIT')
+        self.assertIn('wait 30 s before the next request. Nothing was deleted', self.error('delete_saved', message_ids=[700]))
+        self.tg.clear_fails = ConnectionError()
+        self.assertIn('outcome unknown', self.error('delete_saved', message_ids=[700]))
+        self.assertIn('unknown', [e['phase'] for e in self.journal()])
+        self.tg.clear_fails, self.tg.undeletable = None, {701}
+        p = self.payload('delete_saved', message_ids=[700, 701])
+        self.assertEqual(p, {'deleted': [700], 'failed': [701], 'partial': True})
+        self.tg.look_fails = ConnectionError()
+        # the first look is before the request: only the one after it fails here
+        self.tg.cleared = []
+        self.assertEqual(self.payload('delete_saved', message_ids=[702]), {'deleted': [702], 'unconfirmed': 'ConnectionError'})
+
+    def test_an_hour_has_a_limit(self):
+        self.payload('read_saved')
+        with mock.patch.object(inbox, 'SAVED_DELETES_PER_HOUR', 2):
+            self.payload('delete_saved', message_ids=[700, 701])
+            self.assertIn('at most 2 Saved Messages an hour', self.error('delete_saved', message_ids=[702]))
+        self.assertIn('1 to 50', self.error('delete_saved', message_ids=list(range(1, 52))))
+
+    def test_doctor_says_they_are_open(self):
+        for opened in (True, False):
+            write_config({'account_id': ME, 'saved_messages': opened})
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': self.tmp.name}):
+                inbox.doctor()
+            self.assertEqual('Saved Messages are open' in out.getvalue(), opened)
+
+    def test_the_words_that_go_with_it(self):
+        self.assertIn('delete_saved needs a yes of its own', inbox.INSTRUCTIONS)
+        tools = {t['name']: t for t in inbox.tool_list()}
+        self.assertTrue(tools['delete_saved']['annotations']['destructiveHint'])
+        self.assertIn('no undo', tools['delete_saved']['description'])
+        self.assertTrue(tools['read_saved']['annotations']['readOnlyHint'])
+
+
 class Protocol(Base):
     def rpc(self, msg):
         async def connect(work):
@@ -2544,10 +2964,10 @@ class Protocol(Base):
         self.assertEqual(r['result']['protocolVersion'], inbox.PROTOCOLS[0])
         tools = {t['name']: t for t in self.rpc({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/list'})['result']['tools']}
         writes = {'send_replies', 'mark_read', 'transcribe', 'edit_folder', 'fix_sent', 'archive_chats', 'mute_chats',
-                  'leave_chats', 'rename_contacts', 'hide_stories'}
+                  'leave_chats', 'rename_contacts', 'hide_stories', 'delete_saved'}
         self.assertEqual(set(tools), writes | {'list_chats', 'overview_chats', 'waiting_for_reply', 'read_chat',
                                                'search_messages', 'lookup_person', 'get_media', 'list_folders',
-                                               'read_chats', 'list_stories'})
+                                               'read_chats', 'list_stories', 'read_saved'})
         self.assertEqual({n for n, t in inbox.TOOLS.items() if t['writes']}, writes)  # Telegram writes: behind permissions.ask
         not_read_only = {n for n, t in tools.items() if not t['annotations']['readOnlyHint']}
         self.assertEqual(not_read_only, writes | {'get_media'})  # + local files
@@ -3281,6 +3701,7 @@ class Config(Base):
                          ({'exclude': ['Анна Иванова']}, 'exclude'), ({'exclude': [{'chat': 11}]}, 'exclude'),
                          ({'account_id': '1000'}, 'account_id'), ({'account_id': True}, 'account_id'),
                          ({'read_only': 'yes'}, 'read_only'), ({'read_only': 1}, 'read_only'),
+                         ({'saved_messages': 'yes'}, 'saved_messages'), ({'saved_messages': None}, 'saved_messages'),
                          ({'timezone': 'Mars/Phobos'}, 'timezone'), ({'timezone': 5}, 'timezone'), ({'timezone': ''}, 'timezone'),
                          ({'exclude_folders': 'Работа'}, 'exclude_folders'), ({'exclude_folders': [3]}, 'exclude_folders'),
                          ({'exclude_folders': ['']}, 'exclude_folders'),
@@ -4249,7 +4670,8 @@ WRITE_CALLS = (('send_replies', {'replies': [{'chat': 12, 'text': 'а', 'seen_up
                ('mute_chats', {'chats': [12], 'mute': True}),
                ('leave_chats', {'chats': [-1000000000500]}),
                ('rename_contacts', {'contacts': [{'user': 11, 'current_name': 'Анна', 'first_name': 'Аня', 'last_name': ''}]}),
-               ('hide_stories', {'hide': True}))
+               ('hide_stories', {'hide': True}),
+               ('delete_saved', {'message_ids': [701]}))
 
 
 class ReadOnly(Base):
@@ -4263,7 +4685,7 @@ class ReadOnly(Base):
             said = self.error(name, **args)
             self.assertIn('runs read-only', said, name)
         self.assertEqual((self.tg.sent, self.tg.read_marks, self.tg.transcribed, self.tg.saved_folders, self.tg.fixed,
-                          self.tg.flow), ([], [], [], [], [], []))
+                          self.tg.flow, self.tg.cleared), ([], [], [], [], [], [], []))
         self.assertFalse(inbox.audit_path().exists())  # not even a journal line: nothing was tried
         self.assertEqual(self.payload('list_chats')['shown'], 5)  # reading goes on
 
@@ -4309,7 +4731,7 @@ class ReadOnly(Base):
     def test_the_lists_of_tools_that_write_agree(self):
         self.assertEqual(set(inbox.WRITE_TOOLS), {'send_replies', 'fix_sent', 'mark_read', 'transcribe', 'edit_folder',
                                                   'archive_chats', 'mute_chats', 'leave_chats', 'rename_contacts',
-                                                  'hide_stories'})
+                                                  'hide_stories', 'delete_saved'})
         self.assertEqual(inbox.ASK_RULES, tuple(f'mcp__tg-inbox__{n}' for n in inbox.WRITE_TOOLS))
 
 
@@ -4515,7 +4937,7 @@ class Doctor(Base):
         code, out = self.run_doctor()
         self.assertEqual(code, inbox.ERROR)
         for said in ('no config at', 'TG_API_ID and TG_API_HASH are needed', 'no session in',
-                     'none of the 10 permissions.ask rules is set', 'nothing was changed'):
+                     'none of the 11 permissions.ask rules is set', 'nothing was changed'):
             self.assertIn(said, out)
         self.assertEqual(sorted(str(f) for f in Path(self.tmp.name).rglob('*')), before)
 
@@ -4525,7 +4947,7 @@ class Doctor(Base):
         code, out = self.run_doctor()
         self.assertEqual(code, inbox.OK, out)
         self.assertNotIn('FAIL', out)
-        self.assertIn('names all 10 tools that write', out)
+        self.assertIn('names all 11 tools that write', out)
         self.assertIn('account bound, 1 chat id(s) and 1 @username(s) in exclude, 1 folder(s) in exclude_folders, time zone set', out)
         self.assertIn('exclude holds @usernames', out)  # a warning, not a failure
         for secret in ('12345', FAKE_HASH, FAKE_HASH[:8], 'anna', 'Работа', str(ME)):
@@ -4538,7 +4960,7 @@ class Doctor(Base):
                                            'mcp__other__transcribe', 5]})
         code, out = self.run_doctor()
         self.assertEqual(code, inbox.ERROR)
-        self.assertIn('lacks: mcp__tg-inbox__transcribe, mcp__tg-inbox__edit_folder, mcp__tg-inbox__archive_chats, '
+        self.assertIn('lacks: mcp__tg-inbox__delete_saved, mcp__tg-inbox__transcribe, mcp__tg-inbox__edit_folder, mcp__tg-inbox__archive_chats, '
                       'mcp__tg-inbox__mute_chats, mcp__tg-inbox__leave_chats, '
                       'mcp__tg-inbox__rename_contacts — Claude Code would not ask', out)
 
@@ -4640,7 +5062,7 @@ class Doctor(Base):
             code, out = self.run_doctor()
             self.assertEqual(code, inbox.ERROR, path)
             self.assertIn('cannot be read (', out)
-            self.assertIn('names all 10 tools that write', out)  # the rest of the look still happens
+            self.assertIn('names all 11 tools that write', out)  # the rest of the look still happens
 
     def test_a_broken_config_is_not_called_read_only(self):
         self.set_up()
@@ -4649,7 +5071,7 @@ class Doctor(Base):
         self.assertEqual(code, inbox.ERROR)
         self.assertNotIn('permissions.ask is not needed', out)
         self.assertIn('the tools that write are off while the config cannot be read', out)
-        self.assertIn('none of the 10 permissions.ask rules is set', out)  # and the rules are still looked at
+        self.assertIn('none of the 11 permissions.ask rules is set', out)  # and the rules are still looked at
 
 
 class Limits(Base):
@@ -4660,7 +5082,8 @@ class Limits(Base):
 
     def test_the_note_names_every_field_other_people_wrote(self):
         for field in ('text', 'transcript', 'name', 'chat_name', 'username', 'sender', 'sender_username',
-                      'forwarded_from', 'title', 'media', 'mime'):
+                      'forwarded_from', 'title', 'media', 'mime', 'links', 'preview', 'place', 'source', 'quote',
+                      'quote_from'):
             self.assertIn(f' {field}', inbox.NOTE, field)
         code = TOOL.read_text('utf8')
         for field in ('chat_name', 'sender_username', 'mime'):  # each is a key of an answer
@@ -4875,8 +5298,8 @@ class Docs(unittest.TestCase):
         self.assertEqual(set(json.loads(snippet)['permissions']['ask']), set(inbox.ASK_RULES))
         self.assertNotRegex(readme, r'(?i)\bfour\b')  # there were four rules once
         self.assertNotRegex(readme, r'(?i)\bfive (tools|rules|entries|`permissions)')  # and five before 1.6.0
-        self.assertIn('The ten `permissions.ask` rules', readme)
-        self.assertEqual(len(inbox.ASK_RULES), 10)  # an eleventh tool that writes changes the README's count too
+        self.assertIn('The eleven `permissions.ask` rules', readme)
+        self.assertEqual(len(inbox.ASK_RULES), 11)  # a twelfth tool that writes changes the README's count too
         self.assertIn('claude mcp add --scope user tg-inbox --env TG_INBOX_READ_ONLY=1 -- ', readme)  # the name before --env
         for word in ('tg-inbox doctor', '`exclude_folders`', '`timezone`', '`read_only`', 'TG_INBOX_READ_ONLY',
                      'agents/tg-triage.md', '~/.claude/agents/tg-triage.md', 'stale_context', 'outcome unknown'):
@@ -4898,7 +5321,8 @@ class Docs(unittest.TestCase):
                      'greeted_unchecked', 'elsewhere_unchecked', 'they_promised', 'promise_overdue', 'scheduled_reply',
                      'answered_elsewhere', 'greeted_today', 'likely_closed', 'unsolicited', 'bot_mention', 'namesakes',
                      'my_last_unchecked', 'folder_unchecked', 'chats_unchecked', 'muted_unchecked', 'closed_skipped', 'left_for_next_call', 'not_done',
-                     'muted_by_default', 'never_wrote', 'scan_limit_in', 'stopped_by', 'closed_chats', 'invite_only'):
+                     'muted_by_default', 'never_wrote', 'scan_limit_in', 'stopped_by', 'closed_chats', 'invite_only',
+                     'masked', 'withheld', 'already_gone', 'failed'):
             self.assertIn(f"'{flag}'", code, flag)
             self.assertIn(flag, self.read('agents/tg-triage.md') + self.read('README.md'), flag)
 
@@ -5284,6 +5708,63 @@ class RealTelethon(unittest.TestCase):
         self.assertEqual([inbox.request_name(r) for r in client.requests], ['messages.GetScheduledHistoryRequest'] * 2)
         self.assertEqual((client.requests[0].peer, client.resolved), (anna, ['me']))
         self.assertIsInstance(client.requests[1].peer, types.InputPeerSelf)
+
+    def test_saved_messages_are_read_and_deleted_with_telethons_classes(self):
+        from telethon import types
+        sent = []
+
+        class Client:
+            tg_inbox_saved = frozenset()
+
+            async def __call__(self, request):
+                inbox.check_request(request, writes=False, saved=self.tg_inbox_saved)
+                bytes(request)
+                sent.append(request)
+                notes = [types.Message(id=i, peer_id=types.PeerUser(ME), date=NOW, message='x') for i in (9, 8)]
+                return SimpleNamespace(messages=[*notes, types.MessageEmpty(id=7, peer_id=None)], count=40, users=[],
+                                       chats=[types.ChatForbidden(id=5, title='Семья')])
+        account = inbox.Telegram(Client())
+        msgs, entities, total, older = asyncio.run(account.saved(3, None))
+        self.assertEqual(([m.id for m in msgs], list(entities), total, older), ([8, 9], [-5], 40, 7))
+        self.assertIsNone(asyncio.run(account.saved(4, None))[3])
+        sent.pop()
+        self.assertEqual((type(sent[0]).__name__, type(sent[0].peer).__name__, sent[0].limit, sent[0].offset_id),
+                         ('GetHistoryRequest', 'InputPeerSelf', 3, 0))
+        found, entities = asyncio.run(account.saved_by_ids([8, 9, 7]))
+        self.assertEqual((sorted(found), list(entities), type(sent[1]).__name__), ([8, 9], [-5], 'GetMessagesRequest'))
+        with self.assertRaises(inbox.Fail):
+            asyncio.run(account.clear([8]))
+        with account.clearing([8, 9]):
+            asyncio.run(account.clear([8, 9]))
+        self.assertEqual((type(sent[-1]).__name__, sent[-1].id, sent[-1].revoke), ('DeleteMessagesRequest', [8, 9], True))
+
+    def test_a_saved_record_reads_telethons_own_message(self):
+        from telethon import types
+        m = types.Message(id=9, peer_id=types.PeerUser(ME), date=NOW, message='🔥 тут', entities=[
+            types.MessageEntityBold(0, 2), types.MessageEntityTextUrl(3, 3, 'https://example.com/x')],
+            media=types.MessageMediaGeo(types.GeoPoint(long=69.2, lat=41.3, access_hash=1)))
+        ctx = inbox.Ctx(None, ME, {'exclude_ids': set(), 'exclude_names': set(), 'exclude_rules': set()})
+        d = inbox.saved_record(m, {}, ctx, {})
+        self.assertEqual((d['links'], d['place']), ([{'text': 'тут', 'url': 'https://example.com/x'}], {'lat': 41.3, 'long': 69.2}))
+        self.assertNotIn('masked', d)
+        m.media = types.MessageMediaWebPage(types.WebPageEmpty(id=1))
+        self.assertNotIn('preview', inbox.saved_record(m, {}, ctx, {}))
+        m.reply_markup = types.ReplyInlineMarkup([types.KeyboardInlineButtonRow([
+            types.KeyboardInlineButton('Купить', types.InlineButtonTypeUrl('https://example.com/buy')),
+            types.KeyboardInlineButton('Код', types.InlineButtonTypeCopy('SALE')),
+            types.KeyboardInlineButton('Ещё', types.InlineButtonTypeCallback(b'x'))])])
+        self.assertEqual(inbox.saved_record(m, {}, ctx, {})['links'][1:], [
+            {'text': 'Купить', 'button': True, 'url': 'https://example.com/buy'}, {'text': 'Код', 'button': True, 'copy': 'SALE'}])
+        m.reply_to = types.MessageReplyHeader(reply_to_msg_id=5, reply_to_peer_id=types.PeerUser(11), quote=True,
+                                              quote_text='адрес')
+        d = inbox.saved_record(m, {}, ctx, {})
+        self.assertEqual((d['quote'], 'reply_to' in d, d['masked']), ('адрес', False, True))  # «Ещё» is not shown
+        m.reply_markup.rows[0].buttons.pop()
+        self.assertNotIn('masked', inbox.saved_record(m, {}, ctx, {}))
+        m.fwd_from = types.MessageFwdHeader(date=NOW, from_id=types.PeerUser(11), saved_from_peer=types.PeerChannel(500))
+        self.assertEqual(inbox.sources_of(m), {11, -1000000000500})
+        ctx.config['exclude_ids'].add(-1000000000500)
+        self.assertIn('withheld', inbox.saved_record(m, {}, ctx, {}))
 
     def test_a_download_watches_its_size_with_telethons_own_callback(self):
         import inspect

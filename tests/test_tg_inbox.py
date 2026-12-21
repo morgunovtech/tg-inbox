@@ -92,6 +92,24 @@ class Msg:
         self.media_unread = False
 
 
+class ReactionEmoji:
+    def __init__(self, emoticon):
+        self.emoticon = emoticon
+
+
+class ReactionCustomEmoji:
+    document_id = 5
+
+
+def reacted(m, mine=(), others=(), min_=False):
+    """`m` with reactions on it: the owner's own ones, in his order, and other people's."""
+    def one(r, order):
+        return SimpleNamespace(reaction=ReactionEmoji(r) if isinstance(r, str) else r, count=1, chosen_order=order)
+    m.reactions = SimpleNamespace(min=min_, results=[*(one(r, None) for r in others),
+                                                     *reversed([one(r, i) for i, r in enumerate(mine)])])
+    return m
+
+
 def Voice(id, out=False, unplayed=True, round_=False):
     m = Msg(id, '', out=out)
     m.media = object()
@@ -948,6 +966,54 @@ class FloodWaitError(RPCError):
     seconds = 30
 
 
+class OwnReaction(Base):
+    """my_reaction: what the owner has already put on a message, so that it is not proposed again."""
+
+    def last_of(self, chat):
+        return self.tg._dialog(chat).message
+
+    def test_read_chat_and_read_chats_show_it_on_its_message_only(self):
+        msgs = [Msg(104, 'а'), reacted(Msg(105, 'б'), mine=['👍'], others=['🔥'])]
+        self.tg.histories[11] = msgs
+        for got in (self.payload('read_chat', chat=11), self.payload('read_chats', chats=[11])['chats'][0]):
+            self.assertEqual([m.get('my_reaction') for m in got['messages']], [None, '👍'])
+            self.assertNotIn('🔥', json.dumps(got, ensure_ascii=False))
+
+    def test_waiting_for_reply_shows_it_short_and_long(self):
+        reacted(self.last_of(11), mine=['❤'])
+        anna = {c['chat']: c for c in self.payload('waiting_for_reply')['chats']}[11]
+        self.assertEqual(anna['my_reaction'], '❤')
+        anna = {c['chat']: c for c in self.payload('waiting_for_reply', compact=False)['chats']}[11]
+        self.assertEqual(anna['last']['my_reaction'], '❤')
+
+    def test_no_own_reaction_no_field(self):
+        reacted(self.last_of(11), others=['🔥'])
+        anna = {c['chat']: c for c in self.payload('waiting_for_reply')['chats']}[11]
+        self.assertFalse({'my_reaction', 'my_reaction_unchecked'} & set(anna))
+
+    def test_several_own_a_custom_one_and_an_answer_that_does_not_say(self):
+        self.assertEqual(inbox.own_reaction(reacted(Msg(1), mine=['👍', ReactionCustomEmoji()])),
+                         {'my_reaction': '👍 custom emoji'})
+        self.assertEqual(inbox.own_reaction(reacted(Msg(1), others=['🔥'], min_=True)), {'my_reaction_unchecked': True})
+        self.assertEqual(inbox.own_reaction(reacted(Msg(1), min_=True)), {})  # no reaction at all: none of his
+        self.assertEqual(inbox.own_reaction(Msg(1)), {})
+
+    def test_an_answer_that_does_not_say_is_flagged_in_the_short_list_too(self):
+        reacted(self.last_of(11), others=['🔥'], min_=True)
+        anna = {c['chat']: c for c in self.payload('waiting_for_reply')['chats']}[11]
+        self.assertIs(anna['my_reaction_unchecked'], True)
+
+    def test_a_withheld_message_shows_none(self):
+        m = reacted(Msg(1, 'x', fwd=Fwd(PeerUser(777000))), mine=['👍'])
+        self.assertNotIn('my_reaction', inbox.describe(m, 11, {}, ME, {'exclude_ids': set(), 'exclude_names': set()}))
+
+    def test_the_texts_name_it(self):
+        for tool in ('read_chat', 'read_chats', 'waiting_for_reply'):
+            self.assertIn('my_reaction', inbox.TOOLS[tool]['description'], tool)
+        self.assertIn('reaction_unchanged', inbox.TOOLS['send_replies']['description'])
+        self.assertIn('my_reaction', inbox.INSTRUCTIONS)
+
+
 class ReadChats(Base):
     def test_several_chats_one_call(self):
         p = self.payload('read_chats', chats=[11, 12, 11])
@@ -1447,6 +1513,33 @@ class SendReplies(Sending):
         self.assertIn('Telegram refused this reaction', text)
         self.assertIn('Already sent before this: chat 12 (#9001)', text)
         self.assertEqual([s[0] for s in self.tg.sent], [12])  # the text after the refused reaction stays unsent
+
+    def test_a_reaction_already_there_stops_nothing(self):
+        self.tg.react_fails = RPCError('MESSAGE_NOT_MODIFIED')
+        p = self.payload('send_replies', replies=[
+            {'chat': 11, 'reaction': '👍', 'seen_up_to': 105},
+            {'chat': 12, 'text': 'Отвечу завтра', 'seen_up_to': 201},
+            {'chat': 'me', 'text': 'Напомнить', 'schedule_at': later(hours=1)}])
+        self.assertEqual(p['sent'][0], {'chat': 11, 'reaction_unchanged': True, 'marked_read': True})
+        self.assertEqual([s['chat'] for s in p['sent']], [11, 12, ME])
+        self.assertEqual(([s[0] for s in self.tg.sent], len(self.tg.scheduled)), ([12], 1))
+        self.assertEqual(self.tg.read_marks, [(11, 105), (12, 201)])
+        self.assertEqual(inbox.sends_last_hour(), 2)  # nothing left for chat 11: the hour does not count it
+        self.assertEqual([e['chat'] for e in self.journal() if e['phase'] == 'unchanged'], [11])
+
+    def test_the_text_beside_a_reaction_already_there_still_goes(self):
+        self.tg.react_fails = RPCError('MESSAGE_NOT_MODIFIED')
+        p = self.payload('send_replies', replies=[{'chat': 11, 'reaction': '👍', 'text': 'а', 'seen_up_to': 105}])
+        self.assertEqual(sorted(p['sent'][0]), ['chat', 'length', 'marked_read', 'message_id', 'reaction_unchanged'])
+        self.assertEqual([s[0] for s in self.tg.sent], [11])
+
+    def test_a_reaction_already_there_is_listed_only_when_its_reply_is_done(self):
+        self.tg.react_fails, self.tg.send_fails = RPCError('MESSAGE_NOT_MODIFIED'), True
+        text = self.error('send_replies', replies=[{'chat': 11, 'reaction': '👍', 'seen_up_to': 105},
+                                                   {'chat': 12, 'text': 'а', 'seen_up_to': 201}])
+        self.assertIn('Already sent: chat 11 (reaction already there)', text)
+        text = self.error('send_replies', replies=[{'chat': 11, 'reaction': '👍', 'text': 'а', 'seen_up_to': 105}])
+        self.assertNotIn('Already sent', text)  # its text did not go, and the reaction was there before
 
     def test_a_reaction_that_went_is_listed_when_its_text_fails(self):
         self.tg.send_fails = True
@@ -4992,6 +5085,17 @@ class RealTelethon(unittest.TestCase):
             self.assertEqual('REACTION' in inbox.telegram_code(error), refused, type(error).__name__)
             self.assertTrue(inbox.not_applied(error))  # each is Telegram's answer: nothing changed
         self.assertIsNone(inbox.pid(types.InputPeerSelf()))  # why close_folders drops None
+
+    def test_an_unchanged_reaction_and_an_own_one_as_telethon_has_them(self):
+        from telethon import errors, types
+        request = functions.messages.SendReactionRequest(peer=types_peer(), msg_id=5)
+        self.assertEqual(inbox.telegram_code(errors.MessageNotModifiedError(request=request)), 'MESSAGE_NOT_MODIFIED')
+        m = types.Message(id=7, peer_id=types.PeerUser(11), date=NOW, message='x', reactions=types.MessageReactions(
+            results=[types.ReactionCount(types.ReactionEmoji('🔥'), 2),
+                     types.ReactionCount(types.ReactionCustomEmoji(5), 1, chosen_order=1),
+                     types.ReactionCount(types.ReactionEmoji('👍'), 1, chosen_order=0)]))
+        self.assertEqual(inbox.own_reaction(m), {'my_reaction': '👍 custom emoji'})
+        self.assertEqual(inbox.own_reaction(types.Message(id=8, peer_id=types.PeerUser(11), date=NOW, message='x')), {})
 
     def test_the_guard_overrides_the_method_every_request_passes(self):
         cls = inbox.guarded(TelegramClient)

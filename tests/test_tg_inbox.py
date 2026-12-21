@@ -283,7 +283,7 @@ class FakeTelegram:
         self.story_list, self.story_cut, self.hidden_ids = [], False, set()  # [(User or Channel, how many stories)]
         self.stories_refused = set()  # Telegram answers no, with no error
         self.saved_list, self.clearable, self.cleared, self.clear_fails, self.undeletable = [], frozenset(), [], None, set()
-        self.look_fails, self.saved_names = None, {}
+        self.look_fails, self.saved_names, self.saved_empty = None, {}, set()
         self.birthday_list, self.birthday_calls, self.birthdays_fail = [], 0, None  # [(User, birthday)]
 
     @contextlib.contextmanager
@@ -310,7 +310,10 @@ class FakeTelegram:
 
     async def saved(self, limit, before_id):
         msgs = [m for m in self.saved_list if not before_id or m.id < before_id]
-        return msgs[-limit:], {-1000000000600: NEWS, 93372553: FATHER, 11: ANNA, **self.saved_names}, len(self.saved_list)
+        page = msgs[-limit:]
+        return ([m for m in page if m.id not in self.saved_empty],
+                {-1000000000600: NEWS, 93372553: FATHER, 11: ANNA, **self.saved_names}, len(self.saved_list),
+                page[0].id if len(page) >= limit else None)
 
     async def saved_by_ids(self, ids):
         return await self.messages_by_id(ids), {-1000000000600: NEWS, 93372553: FATHER, 11: ANNA, **self.saved_names}
@@ -2598,6 +2601,11 @@ class MessageMediaContact:
     pass
 
 
+class ChannelForbidden:
+    def __init__(self, id, title):
+        self.id, self.title = id, title
+
+
 def note(id, text='', **kw):
     return Msg(id, text, peer=PeerUser(ME), **kw)
 
@@ -2674,8 +2682,8 @@ class Saved(Base):
         saved = self.tg.saved
 
         async def with_news(limit, before_id):
-            msgs, entities, total = await saved(limit, before_id)
-            return msgs, {**entities, -1000000000600: news}, total
+            msgs, entities, *rest = await saved(limit, before_id)
+            return msgs, {**entities, -1000000000600: news}, *rest
         self.tg.saved = with_news
         a, b, c, d, e = self.payload('read_saved')['messages']
         self.assertEqual(a['links'], [{'text': 'читать', 'url': 'https://example.com/hidden'},
@@ -2783,6 +2791,38 @@ class Saved(Base):
         self.assertEqual(self.payload('read_saved')['messages'][0]['text'], 'текст')
         self.tg.saved_names = {-1000000000777: Channel(777, 'Семья', username='family_chat')}
         self.assertIn('withheld', self.payload('read_saved')['messages'][0])
+        self.tg.saved_names = {-1000000000777: ChannelForbidden(777, 'Семья')}  # he was put out: no @username any more
+        self.assertIn('did not name', self.payload('read_saved')['messages'][0]['withheld'])
+
+    def test_a_quote_inside_saved_messages_is_as_closed_as_what_it_quotes(self):
+        write_config({'account_id': ME, 'saved_messages': True, 'exclude': [-1000000000500]})
+
+        def quoting(id, of, **kw):
+            m = note(id, 'позвонить', **kw)
+            m.reply_to = answer(reply_to_msg_id=of, quote_text='адрес')
+            return m
+        self.tg.saved_list = [note(780, 'адрес', fwd=saved_from(PeerChannel(500), PeerUser(11))), note(781, 'адрес'),
+                              quoting(782, 780, media=pdf()), quoting(783, 781), quoting(784, 99), quoting(785, 105)]
+        self.tg.by_id[105] = Msg(105, 'адрес', peer=PeerUser(11))  # not a message of Saved Messages
+        for limit in (6, 4):  # the quoted ones on the same page, then on an older one
+            shut, fine, gone, foreign = self.payload('read_saved', limit=limit)['messages'][-4:]
+            self.assertEqual((shut['text'], shut['withheld']), ('', 'it quotes a message of a closed chat'))
+            self.assertNotIn('quote', shut)
+            self.assertEqual((fine['quote'], fine['reply_to'], 'masked' in fine), ('адрес', 781, False))
+            for m in (gone, foreign):
+                self.assertEqual(('quote' in m, m['masked']), (False, True))
+        self.assertIn('is withheld', self.error('get_media', chat='me', message_id=782))
+
+        async def broken(ids):
+            raise ConnectionError
+        self.tg.saved_by_ids = broken
+        m = self.payload('read_saved', limit=3)['messages'][0]
+        self.assertEqual((m['id'], 'quote' in m, m['masked']), (783, False, True))
+
+    def test_an_empty_message_does_not_end_the_pages(self):
+        self.tg.saved_empty = {702}
+        p = self.payload('read_saved', limit=2)
+        self.assertEqual((self.ids(p), p['more_before']), ([703], 702))
 
     def test_a_quote_is_shown_and_what_is_not_shown_is_marked(self):
         def answering(id, **kw):
@@ -5018,7 +5058,8 @@ class Limits(Base):
 
     def test_the_note_names_every_field_other_people_wrote(self):
         for field in ('text', 'transcript', 'name', 'chat_name', 'username', 'sender', 'sender_username',
-                      'forwarded_from', 'title', 'media', 'mime', 'links', 'preview', 'place', 'source'):
+                      'forwarded_from', 'title', 'media', 'mime', 'links', 'preview', 'place', 'source', 'quote',
+                      'quote_from'):
             self.assertIn(f' {field}', inbox.NOTE, field)
         code = TOOL.read_text('utf8')
         for field in ('chat_name', 'sender_username', 'mime'):  # each is a key of an answer
@@ -5659,10 +5700,12 @@ class RealTelethon(unittest.TestCase):
                 return SimpleNamespace(messages=[*notes, types.MessageEmpty(id=7, peer_id=None)], count=40, users=[],
                                        chats=[types.ChatForbidden(id=5, title='Семья')])
         account = inbox.Telegram(Client())
-        msgs, entities, total = asyncio.run(account.saved(2, None))
-        self.assertEqual(([m.id for m in msgs], list(entities), total), ([8, 9], [-5], 40))
+        msgs, entities, total, older = asyncio.run(account.saved(3, None))
+        self.assertEqual(([m.id for m in msgs], list(entities), total, older), ([8, 9], [-5], 40, 7))
+        self.assertIsNone(asyncio.run(account.saved(4, None))[3])
+        sent.pop()
         self.assertEqual((type(sent[0]).__name__, type(sent[0].peer).__name__, sent[0].limit, sent[0].offset_id),
-                         ('GetHistoryRequest', 'InputPeerSelf', 2, 0))
+                         ('GetHistoryRequest', 'InputPeerSelf', 3, 0))
         found, entities = asyncio.run(account.saved_by_ids([8, 9, 7]))
         self.assertEqual((sorted(found), list(entities), type(sent[1]).__name__), ([8, 9], [-5], 'GetMessagesRequest'))
         with self.assertRaises(inbox.Fail):
@@ -5677,25 +5720,25 @@ class RealTelethon(unittest.TestCase):
             types.MessageEntityBold(0, 2), types.MessageEntityTextUrl(3, 3, 'https://example.com/x')],
             media=types.MessageMediaGeo(types.GeoPoint(long=69.2, lat=41.3, access_hash=1)))
         ctx = inbox.Ctx(None, ME, inbox.load_config())
-        d = inbox.saved_record(m, {}, ctx)
+        d = inbox.saved_record(m, {}, ctx, {})
         self.assertEqual((d['links'], d['place']), ([{'text': 'тут', 'url': 'https://example.com/x'}], {'lat': 41.3, 'long': 69.2}))
         self.assertNotIn('masked', d)
         m.media = types.MessageMediaWebPage(types.WebPageEmpty(id=1))
-        self.assertNotIn('preview', inbox.saved_record(m, {}, ctx))
+        self.assertNotIn('preview', inbox.saved_record(m, {}, ctx, {}))
         m.reply_markup = types.ReplyInlineMarkup([types.KeyboardInlineButtonRow([
             types.KeyboardInlineButton('Купить', types.InlineButtonTypeUrl('https://example.com/buy')),
             types.KeyboardInlineButton('Код', types.InlineButtonTypeCopy('SALE')),
             types.KeyboardInlineButton('Ещё', types.InlineButtonTypeCallback(b'x'))])])
-        self.assertEqual(inbox.saved_record(m, {}, ctx)['links'][1:], [
+        self.assertEqual(inbox.saved_record(m, {}, ctx, {})['links'][1:], [
             {'text': 'Купить', 'button': True, 'url': 'https://example.com/buy'}, {'text': 'Код', 'button': True, 'copy': 'SALE'}])
         m.reply_to = types.MessageReplyHeader(reply_to_msg_id=5, reply_to_peer_id=types.PeerUser(11), quote=True,
                                               quote_text='адрес')
-        d = inbox.saved_record(m, {}, ctx)
+        d = inbox.saved_record(m, {}, ctx, {})
         self.assertEqual((d['quote'], 'reply_to' in d, 'masked' in d), ('адрес', False, False))
         m.fwd_from = types.MessageFwdHeader(date=NOW, from_id=types.PeerUser(11), saved_from_peer=types.PeerChannel(500))
         self.assertEqual(inbox.sources_of(m), {11, -1000000000500})
         ctx.config['exclude_ids'].add(-1000000000500)
-        self.assertIn('withheld', inbox.saved_record(m, {}, ctx))
+        self.assertIn('withheld', inbox.saved_record(m, {}, ctx, {}))
 
     def test_a_download_watches_its_size_with_telethons_own_callback(self):
         import inspect

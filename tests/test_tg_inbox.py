@@ -3786,6 +3786,8 @@ class RenameContacts(Flow):
                                  (ME, 'Я', 'never shown'), ('anna', 'Анна Л.', 'user')):
             self.assertIn(words, self.error('rename_contacts', contacts=[self.line(user, now)]), user)
         self.assertIn('named twice', self.error('rename_contacts', contacts=[self.line(), self.line()]))
+        said = self.error('rename_contacts', contacts=[self.line(987654)])  # known to Telegram, not to this session
+        self.assertIn('lookup_person with their @username first, then this with the id', said)
         write_config({'account_id': ME, 'exclude': [11]})
         self.assertIn('never shown', self.error('rename_contacts', contacts=[self.line()]))
         self.assertEqual(self.tg.renamed, [])

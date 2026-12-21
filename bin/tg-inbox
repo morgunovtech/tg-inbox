@@ -906,9 +906,11 @@ def remember_shown(ctx: Ctx, now: float | None = None) -> None:
     now = now or time.time()
     for cid, got in ctx.seen.items():
         before = SHOWN.get((ctx.me, cid))
-        if cid in ctx.paged and before and got[1] < before[1][1] and shown_before(ctx.me, cid, now):
-            continue  # an older page, not the end of the chat: a second look still goes on from the newest one
+        if cid in ctx.paged and shown_before(ctx.me, cid, now):
+            continue  # a page by a cursor may leave out what was shown: a second look still answers for all of that
         SHOWN[ctx.me, cid] = (before[0] if before and cid in ctx.continued else now, got)
+    for cid in ctx.emptied:
+        SHOWN.pop((ctx.me, cid), None)
 
 
 def shown_before(account: int, chat: int, now: float | None = None) -> list[int] | None:
@@ -1384,6 +1386,7 @@ class Ctx:
         self.seen: dict[int, list[int]] = {}  # read_chat: {chat: receipt_of what was shown}
         self.continued: set[int] = set()  # of them, the chats whose earlier messages were not repeated (new_only)
         self.paged: set[int] = set()  # and the chats read from a message on or back (before_id, after_id, unread)
+        self.emptied: set[int] = set()  # and the chats shown before that hold no message now
         self.transcribed = 0
         self.tz = config.get('tz')  # the owner's time zone; None is this machine's
         self.scanned = 0  # dialogs Telegram handed over for this call's list
@@ -2511,7 +2514,8 @@ async def t_read_chat(ctx: Ctx, chat, limit: int = 30, before_id: int | None = N
         if d.get('unread') is False:
             del d['unread']
     # More came before this page: the look was full, or a page with a change left out the older ones it fetched.
-    full_page, got = not kept and (len(fetched) >= limit or changed and len(msgs) < len(fetched)), len(out)
+    full_page = not kept and (len(fetched) >= (want if changed else limit) or changed and len(msgs) < len(fetched))
+    got = len(out)
     # The page goes on from a message: what does not fit is left at its new end, for the next look — and never
     # the change itself, under a receipt that would call it seen.
     onward = forward is not None or kept or changed
@@ -2541,6 +2545,8 @@ async def t_read_chat(ctx: Ctx, chat, limit: int = 30, before_id: int | None = N
         ctx.continued.add(cid)
     elif msgs:
         ctx.seen[cid] = receipt_of(msgs)  # what was shown: send_replies checks it against the chat later
+    elif before is not None:
+        ctx.emptied.add(cid)
     return {
         'chat': cid, 'name': display_name(entity), 'kind': kind_of(entity),
         **({'contact': bool(getattr(entity, 'contact', False))} if kind_of(entity) == 'person' else {}),

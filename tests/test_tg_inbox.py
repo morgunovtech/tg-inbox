@@ -1066,6 +1066,24 @@ class SecondLook(Base):
         self.assertEqual((self.ids(p), p['shown_again']), ([96, 97, 98, 99, 100], {'deleted': 5}))
         self.assertEqual(self.look()['messages'], [])
 
+    def test_a_narrower_page_does_not_drop_what_was_shown_before_it(self):
+        self.payload('read_chat', chat=11, after_id=103)  # 104, 105: the end of the chat, and not all that was shown
+        self.tg.histories[11][-5].edit_date = dt.datetime.now(dt.UTC)  # 101
+        self.assertEqual(self.look()['shown_again'], {'edited': [101]})
+
+    def test_a_chat_emptied_is_told_once(self):
+        self.tg.histories[11] = []
+        self.assertEqual(self.look()['shown_again'], {'deleted': 5})
+        p = self.look()
+        self.assertEqual(p['messages'], [])
+        self.assertNotIn('shown_again', p)
+
+    def test_a_changed_page_from_the_first_message_has_nothing_before_it(self):
+        self.tg.histories[11] = [Msg(i, f'сообщение {i}') for i in range(101, 106)]
+        self.tg.histories[11][-1].edit_date = dt.datetime.now(dt.UTC)
+        p = self.look()
+        self.assertEqual((self.ids(p), p['shown_again'], p['more_before']), ([101, 102, 103, 104, 105], {'edited': [105]}, None))
+
     def test_a_change_is_in_the_page_even_when_the_rest_does_not_fit(self):
         self.tg.histories[11][-5].edit_date = dt.datetime.now(dt.UTC)  # 101, the oldest shown
         self.arrives(106)

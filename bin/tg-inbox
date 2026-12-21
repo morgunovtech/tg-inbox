@@ -98,7 +98,7 @@ import unicodedata
 import zoneinfo
 from pathlib import Path
 
-VERSION = '1.6.5'
+VERSION = '1.7.0'
 PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 
 DIALOG_SCAN = 500      # dialogs looked through per list
@@ -895,6 +895,29 @@ def edit_stamp(m) -> int:
     return int(when.timestamp() if isinstance(when, dt.datetime) else when)
 
 
+# What this server has shown since it started: {(account, chat): (when, receipt_of it)}. One session of
+# Claude runs one server, so what is here was shown in that session — which the journal cannot tell.
+SHOWN: dict[tuple[int, int], tuple[float, list[int]]] = {}
+
+
+def remember_shown(ctx: Ctx, now: float | None = None) -> None:
+    """After an answer went out: what it showed of each chat. A chat whose earlier messages were left
+    out keeps the time they were shown, so they are shown again once READ_HOURS have passed."""
+    now = now or time.time()
+    for cid, got in ctx.seen.items():
+        before = SHOWN.get((ctx.me, cid))
+        if cid in ctx.paged and shown_before(ctx.me, cid, now):
+            continue  # a page by a cursor may leave out what was shown: a second look still answers for all of that
+        SHOWN[ctx.me, cid] = (before[0] if before and cid in ctx.continued else now, got)
+    for cid in ctx.emptied:
+        SHOWN.pop((ctx.me, cid), None)
+
+
+def shown_before(account: int, chat: int, now: float | None = None) -> list[int] | None:
+    when, got = SHOWN.get((account, chat), (0, None))
+    return got if (now or time.time()) - when < READ_HOURS * 3600 else None
+
+
 def receipt_of(msgs) -> list[int]:
     """[oldest id, newest id, how many, newest edit] of the messages an answer shows: what the
     journal keeps of a read, so that a later send can tell whether they changed."""
@@ -1134,14 +1157,14 @@ class Telegram:
             msgs = list(reversed(await self.client.get_messages(peer, limit=limit, offset_id=before_id or 0)))
         return msgs, _entities_of(msgs)
 
-    async def search(self, query: str, peer, limit: int, archived: bool = False) -> tuple:
+    async def search(self, query: str, peer, limit: int, archived: bool = False, since=None) -> tuple:
         """(messages newest first, {id: entity}); without a peer, the main list — or the archive."""
         from telethon import functions, types
         if peer is not None:
             msgs = list(await self.client.get_messages(peer, limit=limit, search=query))
             return msgs, _entities_of(msgs)
         r = await self.client(functions.messages.SearchGlobalRequest(
-            q=query, filter=types.InputMessagesFilterEmpty(), min_date=None, max_date=None, offset_rate=0,
+            q=query, filter=types.InputMessagesFilterEmpty(), min_date=since, max_date=None, offset_rate=0,
             offset_peer=types.InputPeerEmpty(), offset_id=0, limit=limit, folder_id=1 if archived else 0))
         return list(r.messages), {pid(e): e for e in [*r.users, *r.chats]}
 
@@ -1361,6 +1384,9 @@ class Ctx:
         self.sent: list[dict] = []
         self.marked: list[dict] = []  # mark_read: what was marked, whatever happens to the rest
         self.seen: dict[int, list[int]] = {}  # read_chat: {chat: receipt_of what was shown}
+        self.continued: set[int] = set()  # of them, the chats whose earlier messages were not repeated (new_only)
+        self.paged: set[int] = set()  # and the chats read from a message on or back (before_id, after_id, unread)
+        self.emptied: set[int] = set()  # and the chats shown before that hold no message now
         self.transcribed = 0
         self.tz = config.get('tz')  # the owner's time zone; None is this machine's
         self.scanned = 0  # dialogs Telegram handed over for this call's list
@@ -2458,22 +2484,47 @@ def fit_page(out: list[dict], budget: int, forward: bool) -> tuple[int, int, boo
 
 
 async def t_read_chat(ctx: Ctx, chat, limit: int = 30, before_id: int | None = None, after_id: int | None = None,
-                      unread: bool = False) -> dict:
+                      unread: bool = False, new_only: bool = False) -> dict:
     if before_id is not None and (after_id is not None or unread):
         raise Fail(REFUSED, 'before_id pages back; after_id and unread page forward: one direction at a time')
     peer, dialog, top, entity, known = await open_chat(ctx, chat)
     read_up_to = int(getattr(dialog, 'read_inbox_max_id', 0) or 0)
     forward = after_id if after_id is not None else (read_up_to if unread else None)
-    msgs, entities = await ctx.tg.history(peer, limit, before_id, forward)
-    entities = {**known, **entities}
     cid = pid(entity)
+    before = shown_before(ctx.me, cid) if new_only else None
+    # as many more as were shown: to see that those are still as they were
+    want = limit if before is None else min(before[2] + limit, HISTORY_MAX)
+    fetched, entities = await ctx.tg.history(peer, want, before_id, forward)
+    entities = {**known, **entities}
+    changes = drift(fetched, before, len(fetched) < want) if before is not None else None
+    kept = before is not None and not changes
+    changed = bool(changes and set(changes) & {'edited', 'deleted'})
+    if before_id is not None or forward is not None:
+        ctx.paged.add(cid)
+    if kept:
+        msgs = [m for m in fetched if m.id > before[1]]
+    elif changed:  # everything shown before, once more: the change is in it
+        msgs = [m for m in fetched if m.id >= before[0]] or fetched[-limit:]  # nothing older takes its place
+    else:
+        msgs = fetched if forward is not None else fetched[-limit:]
     out = [describe(m, cid, entities, ctx.me, ctx.config, read_up_to) for m in msgs]
-    full_page, got = len(out) == limit, len(out)
-    lo, hi, truncated = fit_page(out, BATCH_CHARS - PAGE_OVERHEAD, forward is not None)
+    for d in out:  # said once, by the chat: a private chat's message is from it, a read message bears no mark
+        if kind_of(entity) in ('person', 'bot') and d.get('sender_id') == cid:
+            del d['sender'], d['sender_id']
+        if d.get('unread') is False:
+            del d['unread']
+    # More came before this page: the look was full, or a page with a change left out the older ones it fetched.
+    full_page = not kept and (len(fetched) >= (want if changed else limit) or changed and len(msgs) < len(fetched))
+    got = len(out)
+    # The page goes on from a message: what does not fit is left at its new end, for the next look — and never
+    # the change itself, under a receipt that would call it seen.
+    onward = forward is not None or kept or changed
+    lo, hi, truncated = fit_page(out, BATCH_CHARS - PAGE_OVERHEAD, onward)
     out, msgs = out[lo:hi], msgs[lo:hi]
     signals = {}
     if kind_of(entity) == 'person' and before_id is None and after_id is None:  # the first read, not a page
-        signals = await person_signals(ctx, peer, cid, top, msgs, forward is not None or full_page or lo > 0)
+        signals = await person_signals(ctx, peer, cid, top, fetched if kept else msgs,
+                                       len(fetched) == want if kept else forward is not None or full_page or lo > 0)
     promises = promise_candidates(msgs, out, dt.datetime.now(dt.UTC), ctx.tz)
     if promises:
         signals['promises'] = promises
@@ -2489,22 +2540,41 @@ async def t_read_chat(ctx: Ctx, chat, limit: int = 30, before_id: int | None = N
             if stops_the_call(e):
                 raise
             signals['scheduled'] = f'unavailable ({telegram_code(e)})'
-    if msgs:
+    if kept:  # shown before and now, as one read: the new ones join on without a gap
+        ctx.seen[cid] = receipt_of([m for m in fetched if before[0] <= m.id <= (msgs[-1].id if msgs else before[1])])
+        ctx.continued.add(cid)
+    elif msgs:
         ctx.seen[cid] = receipt_of(msgs)  # what was shown: send_replies checks it against the chat later
+    elif before is not None:
+        ctx.emptied.add(cid)
     return {
         'chat': cid, 'name': display_name(entity), 'kind': kind_of(entity),
         **({'contact': bool(getattr(entity, 'contact', False))} if kind_of(entity) == 'person' else {}),
         **({'archived': True} if getattr(dialog, 'folder_id', None) == 1 else {}),
         'unread': int(getattr(dialog, 'unread_count', 0) or 0), 'read_up_to': read_up_to,
         'latest_id': getattr(dialog, 'top_message', None),
-        'seen_up_to': max((m['id'] for m in out), default=None),
+        'seen_up_to': max((m['id'] for m in out), default=before[1] if kept else None),
         'last_word': ('me' if top is not None and top.out else 'them') if top is not None else None,
         **signals,
+        **({'shown_up_to': before[1]} if kept else {'shown_again': changes} if changes else {}),
         'messages': out,
         **({'truncated': True} if truncated else {}),
-        'more_before': out[0]['id'] if out and forward is None and (full_page or lo > 0) else None,
-        'more_after': out[-1]['id'] if out and forward is not None and (full_page or hi < got) else None,
+        'more_before': out[0]['id'] if out and (changed or not onward) and (full_page or lo > 0) else None,
+        'more_after': out[-1]['id'] if out and onward and (hi < got or full_page and not changed) else None,
     }
+
+
+def drift(msgs: list, receipt: list[int], whole: bool) -> dict:
+    """What became of the messages of a receipt, by a page that ends with the newest one: {} when they are
+    all there as they were; `edited` (ids) and `deleted` (how many); `not_reached` when the page does not go
+    back to them all, so nobody can tell. `whole`: the page holds the chat from its first message."""
+    oldest, newest, count, edited_at = receipt
+    same = [m for m in msgs if oldest <= m.id <= newest]
+    edited = [m.id for m in same if edit_stamp(m) > edited_at]
+    missing = count - len(same)
+    reached = whole or bool(msgs) and msgs[0].id <= oldest
+    return {**({'edited': edited} if edited else {}),
+            **({'deleted' if reached else 'not_reached': missing} if missing else {})}
 
 
 async def person_signals(ctx: Ctx, peer, cid: int, top, msgs: list, more_before: bool) -> dict:
@@ -2530,14 +2600,16 @@ async def person_signals(ctx: Ctx, peer, cid: int, top, msgs: list, more_before:
     return out
 
 
-async def t_read_chats(ctx: Ctx, chats: list, limit: int = 15, unread: bool = False) -> dict:
+async def t_read_chats(ctx: Ctx, chats: list, limit: int = 15, unread: bool = False, new_only: bool = False) -> dict:
     """read_chat for several chats over one connection. A chat that cannot be read is
     an entry with its error; chats past the answer's size are named in not_read."""
+    if new_only and unread:
+        raise Fail(REFUSED, 'new_only and unread start a chat at different messages: one of them at a time')
     out, size = [], 0
     chats = list(dict.fromkeys(chats))
     for i, chat in enumerate(chats):
         try:
-            rec = await t_read_chat(ctx, chat, limit=limit, unread=unread)
+            rec = await t_read_chat(ctx, chat, limit=limit, unread=unread, new_only=new_only)
         except Fail as f:
             if f.code != REFUSED:
                 raise
@@ -2549,7 +2621,8 @@ async def t_read_chats(ctx: Ctx, chats: list, limit: int = 15, unread: bool = Fa
         size += len(json.dumps(rec, ensure_ascii=False))
         if out and size > BATCH_CHARS:
             if 'error' not in rec:
-                ctx.seen.pop(rec['chat'], None)  # not shown: no proof of a read
+                ctx.seen.pop(rec['chat'], None)
+                ctx.emptied.discard(rec['chat'])  # not shown: no proof of a read
             mark_namesakes(out)
             return {'chats': out, 'not_read': chats[i:]}
         out.append(rec)
@@ -2593,17 +2666,21 @@ async def t_transcribe(ctx: Ctx, chat, message_ids: list[int]) -> dict:
     return {'chat': cid, 'name': display_name(entity), 'messages': [d for _m, d in out]}
 
 
-async def t_search_messages(ctx: Ctx, query: str, chat=None, limit: int = 20, archived: bool = False) -> dict:
+async def t_search_messages(ctx: Ctx, query: str, chat=None, limit: int = 20, archived: bool = False,
+                            days: int | None = None) -> dict:
+    since = dt.datetime.now(dt.UTC) - dt.timedelta(days=days) if days else None
     peer, cid, known = None, None, {}
     if chat is not None:
         if archived:
             raise Fail(REFUSED, 'archived searches the archive across chats; with a chat, leave it out')
         peer, _, _, entity, known = await open_chat(ctx, chat)
         cid = pid(entity)
-    msgs, entities = await ctx.tg.search(query, peer, min(limit * 2, 100), archived)
+    msgs, entities = await ctx.tg.search(query, peer, min(limit * 2, 100), archived, *([since] if since else []))
     entities = {**known, **entities}
     found = []
     for m in msgs:
+        if since is not None and _when(m) is not None and _when(m) < since:
+            continue
         mcid = cid or pid(getattr(m, 'peer_id', None))
         chat_entity = entities.get(mcid)
         # one chat named: any chat that is not closed, a channel too; across chats: no channels
@@ -2615,7 +2692,7 @@ async def t_search_messages(ctx: Ctx, query: str, chat=None, limit: int = 20, ar
         if len(found) >= limit:
             break
     ctx.chats = sorted({f['chat'] for f in found})
-    return {'query': safe_name(query), 'found': len(found), 'messages': found}
+    return {'query': safe_name(query), **({'days': days} if days else {}), 'found': len(found), 'messages': found}
 
 
 async def t_send_replies(ctx: Ctx, replies: list) -> dict:
@@ -3528,7 +3605,8 @@ TOOLS = {
                        'not read to its start) and answered_elsewhere (as in waiting_for_reply). promises: messages '
                        'here that read like a promise, the owner\'s or theirs, with when each is due — candidates by '
                        'wording, see what came after. scheduled: texts waiting to go out here. truncated: the page '
-                       'did not fit, more_before / more_after continue it.' + UNTRUSTED_FIELDS,
+                       'did not fit, more_before / more_after continue it. In a private chat a message from them names no '
+                       'sender: it is the chat\'s own person; unread stands only on unread messages.' + UNTRUSTED_FIELDS,
         'schema': {'chat': CHAT_SCHEMA,
                    'limit': {'type': 'integer', 'default': 30, 'minimum': 1, 'maximum': HISTORY_MAX},
                    'before_id': {'type': 'integer', 'minimum': 1, 'maximum': MSG_ID_MAX,
@@ -3545,14 +3623,22 @@ TOOLS = {
         'description': f'read_chat for up to {BATCH_CHATS} chats at once, over one connection: use it whenever more than '
                        'one chat is to be read. Each entry is what read_chat returns, or an error for that chat '
                        'alone; not_read names the chats left for the next call because the answer is full; '
-                       'namesakes: other people read here with the same first name — different people.'
-                       + UNTRUSTED_FIELDS,
+                       'namesakes: other people read here with the same first name — different people. '
+                       'new_only=true for a second look in one session, while the first is still in your context: '
+                       'of a chat shown before only what came after shown_up_to, none when nothing did (truncated: the '
+                       'rest comes with new_only once more). shown_again says why messages are repeated: edited (ids) '
+                       'or deleted (how many) among those shown before — all of them come again; not_reached: more is '
+                       'new than a page, the latest messages come as in a first read, and a reply answers for them '
+                       'alone. A chat not shown before is read as usual; pages read by a cursor in between may come again.' + UNTRUSTED_FIELDS,
         'schema': {'chats': {'type': 'array', 'minItems': 1, 'maxItems': BATCH_CHATS, 'items': CHAT_SCHEMA},
                    'limit': {'type': 'integer', 'default': 15, 'minimum': 1, 'maximum': BATCH_HISTORY,
                              'description': 'messages of each chat'},
                    'unread': {'type': 'boolean', 'default': False,
-                              'description': 'start each chat at its first unread message'}},
-        'args': {'chats': _chats, 'limit': lambda v, n: _int(v, n, 1, BATCH_HISTORY), 'unread': _bool},
+                              'description': 'start each chat at its first unread message'},
+                   'new_only': {'type': 'boolean', 'default': False,
+                                'description': 'only what came since this session was shown the chat; not with unread'}},
+        'args': {'chats': _chats, 'limit': lambda v, n: _int(v, n, 1, BATCH_HISTORY), 'unread': _bool,
+                 'new_only': _bool},
     },
     'search_messages': {
         'run': t_search_messages, 'writes': False, 'required': ['query'],
@@ -3562,8 +3648,10 @@ TOOLS = {
         'schema': {'query': {'type': 'string'}, 'chat': CHAT_SCHEMA,
                    'limit': {'type': 'integer', 'default': 20, 'minimum': 1, 'maximum': SEARCH_MAX},
                    'archived': {'type': 'boolean', 'default': False,
-                                'description': 'across the archive instead of the main list; not with chat'}},
-        'args': {'query': lambda v, n: _str(v, n, 256), 'chat': lambda v, n: _chat(v),
+                                'description': 'across the archive instead of the main list; not with chat'},
+                   'days': {'type': 'integer', 'minimum': 1, 'maximum': 3650,
+                            'description': 'only messages of the last so many days'}},
+        'args': {'query': lambda v, n: _str(v, n, 256), 'days': lambda v, n: _int(v, n, 1, 3650), 'chat': lambda v, n: _chat(v),
                  'limit': lambda v, n: _int(v, n, 1, SEARCH_MAX), 'archived': _bool},
     },
     'lookup_person': {
@@ -3886,6 +3974,7 @@ async def call_tool(name: str, raw_args, connect=None) -> dict:
     if ctx.transcribed:
         done['transcribed'] = ctx.transcribed
     audit_quietly(done)
+    remember_shown(ctx)
     return envelope(name, payload)
 
 

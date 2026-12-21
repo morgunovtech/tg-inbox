@@ -261,6 +261,7 @@ class FakeTelegram:
         self.own, self.own_calls, self.flow, self.flow_fails, self.leavable = {}, [], [], {}, None
         self.scans = []  # every look at a dialog list: (limit, archived, wait)
         self.own_slow, self.scan_fails = 0, None
+        self.renamable, self.renamed, self.rename_fails, self.rename_answers = None, [], {}, {}
         self.birthday_list, self.birthday_calls, self.birthdays_fail = [], 0, None  # [(User, birthday)]
 
     @contextlib.contextmanager
@@ -323,6 +324,26 @@ class FakeTelegram:
             yield
         finally:
             self.leavable = None
+
+    @contextlib.contextmanager
+    def renaming(self, user_id):
+        self.renamable = user_id
+        try:
+            yield
+        finally:
+            self.renamable = None
+
+    async def rename(self, peer, first, last, phone, note):
+        user = await self.entity(peer)
+        assert self.renamable == user.id, 'only inside renaming() of this very contact'
+        if user.id in self.rename_fails:
+            raise self.rename_fails[user.id]
+        self.renamed.append((user.id, first, last, phone, note))
+        if user.id in self.rename_answers:
+            return self.rename_answers[user.id]
+        now = User(user.id, first, contact=True)
+        now.last_name, now.phone = last or None, phone or None
+        return now
 
     def _flow(self, kind, peer):
         """A change of one chat: what the test told this chat to fail with, or nothing."""
@@ -774,6 +795,32 @@ class Guard(unittest.TestCase):
                 self.run_call(small)
         self.assertEqual(len(self.client.calls), 2)
         self.assertEqual(inbox.LEAVE_REQUESTS & (inbox.READ_REQUESTS | inbox.WRITE_REQUESTS | inbox.FIX_REQUESTS), set())
+
+    def test_a_new_name_passes_only_for_the_contact_that_was_checked(self):
+        request = fake_request('contacts', 'AddContactRequest')
+        request.id, request.add_phone_privacy_exception = PeerUser(11), None
+        with self.assertRaises(inbox.Fail):
+            self.run_call(request)
+        with self.account.writing(), self.assertRaises(inbox.Fail):  # writing does not allow it
+            self.run_call(request)
+        with self.account.renaming(12), self.assertRaises(inbox.Fail) as e:  # another person's door
+            self.run_call(request)
+        self.assertIn('only for a contact rename_contacts has checked', str(e.exception))
+        with self.account.renaming(11):
+            self.assertEqual(self.run_call(request), 'ok')
+            request.add_phone_privacy_exception = True  # would show the owner's number to them
+            with self.assertRaises(inbox.Fail) as e:
+                self.run_call(request)
+            self.assertIn('never shows the owner', str(e.exception))
+            request.add_phone_privacy_exception, request.id = None, type('InputUserSelf', (), {})()
+            with self.assertRaises(inbox.Fail):
+                self.run_call(request)
+        request.id = PeerUser(11)
+        with self.assertRaises(inbox.Fail):  # and the door closes again
+            self.run_call(request)
+        self.assertEqual(len(self.client.calls), 1)
+        self.assertEqual(inbox.RENAME_REQUESTS & (inbox.READ_REQUESTS | inbox.WRITE_REQUESTS | inbox.FIX_REQUESTS
+                                                  | inbox.LEAVE_REQUESTS), set())
 
     def test_only_the_writes_pass_inside_writing(self):
         with self.assertRaises(inbox.Fail):  # a transcript marks the voice listened: not while reading
@@ -2378,7 +2425,7 @@ class Protocol(Base):
         self.assertEqual(r['result']['protocolVersion'], inbox.PROTOCOLS[0])
         tools = {t['name']: t for t in self.rpc({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/list'})['result']['tools']}
         writes = {'send_replies', 'mark_read', 'transcribe', 'edit_folder', 'fix_sent', 'archive_chats', 'mute_chats',
-                  'leave_chats'}
+                  'leave_chats', 'rename_contacts'}
         self.assertEqual(set(tools), writes | {'list_chats', 'overview_chats', 'waiting_for_reply', 'read_chat',
                                                'search_messages', 'lookup_person', 'get_media', 'list_folders',
                                                'read_chats'})
@@ -3698,6 +3745,94 @@ class MuteChats(Flow):
             self.assertIn('at most 3 chats an hour', self.error('mute_chats', chats=[14], mute=True))
 
 
+class RenameContacts(Flow):
+    def setUp(self):
+        super().setUp()
+        for user, last, phone in ((ANNA, 'Л.', '15550100'), (OLEG, None, None)):
+            p = mock.patch.multiple(user, create=True, last_name=last, phone=phone)
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def line(user=11, now='Анна Л.', first='Анна', last='Лесная, Ромашка, Дизайнер'):
+        return {'user': user, 'current_name': now, 'first_name': first, 'last_name': last}
+
+    def test_a_contact_gets_a_new_name_and_keeps_its_number_and_note(self):
+        note = SimpleNamespace(text='заметка')
+        self.tg.full_users[11] = SimpleNamespace(note=note)
+        p = self.payload('rename_contacts', contacts=[self.line(), self.line(13, 'Олег', 'Олег', '')])
+        self.assertEqual(self.tg.renamed, [(11, 'Анна', 'Лесная, Ромашка, Дизайнер', '15550100', note)])
+        self.assertEqual((p['renamed'], p['unchanged']), (1, 1))
+        self.assertNotIn('partial', p)
+        self.assertEqual(p['chats'], [
+            {'chat': 11, 'name': 'Анна Лесная, Ромашка, Дизайнер', 'was': {'first_name': 'Анна', 'last_name': 'Л.'},
+             'result': 'renamed'},
+            {'chat': 13, 'name': 'Олег', 'was': {'first_name': 'Олег', 'last_name': ''}, 'result': 'unchanged'}])
+        intent, applied = self.applied('rename_contacts')
+        self.assertEqual((intent['chats'], applied['renamed']), ([11], [11]))
+        for secret in ('Анна', 'Лесная', 'Ромашка', '15550100', 'заметка'):
+            self.assertNotIn(secret, json.dumps(self.journal(), ensure_ascii=False))
+        self.assertNotIn('15550100', json.dumps(p))
+
+    def test_another_name_than_the_owner_saw_stops_the_call(self):
+        said = self.error('rename_contacts', contacts=[self.line(13, 'Олег', 'Олег', 'Б.'), self.line(now='Анна')])
+        self.assertIn('contact 11 has another name now: «Анна Л.»', said)
+        self.assertEqual((self.tg.renamed, self.applied('rename_contacts')), ([], []))
+        self.assertNotIn('Анна', json.dumps(self.journal(), ensure_ascii=False))
+
+    def test_who_is_never_renamed(self):
+        for user, now, words in ((12, 'Незнакомец', 'is not a contact'), (14, 'Some', 'is not a person'),
+                                 (FAMILY_ID, 'Семья', 'is not a person'), (777000, 'Telegram', 'never shown'),
+                                 (ME, 'Я', 'never shown'), ('cmo_person', CMO.first_name, 'is not a contact')):
+            self.assertIn(words, self.error('rename_contacts', contacts=[self.line(user, now)]), user)
+        self.assertIn('named twice', self.error('rename_contacts', contacts=[self.line(), self.line('anna')]))
+        write_config({'account_id': ME, 'exclude': [11]})
+        self.assertIn('never shown', self.error('rename_contacts', contacts=[self.line()]))
+        self.assertEqual(self.tg.renamed, [])
+
+    def test_a_name_telegram_would_cut_or_nobody_can_see_is_refused(self):
+        for bad, words in (({'first': ''}, '1 to 64'), ({'first': ' '}, '1 to 64'), ({'last': 'я' * 65}, '0 to 64'),
+                           ({'last': 'а\u202eб'}, 'invisible'), ({'last': 'а\nб'}, 'one line'), ({'first': 5}, 'is text')):
+            self.assertIn(words, self.error('rename_contacts', contacts=[self.line(**bad)]), bad)
+        short = self.line()
+        del short['current_name']
+        for contacts in ([], [self.line()] * 31, [short], [{**self.line(), 'phone': '1'}], 'все'):
+            self.error('rename_contacts', contacts=contacts)
+        self.assertEqual(self.tg.renamed, [])
+
+    def test_what_telegrams_answer_does_not_show_is_said(self):
+        other = User(11, 'Анна', contact=True)
+        other.phone = None
+        for answer, flags in ((None, {'unconfirmed': True}), (other, {'unconfirmed': True, 'phone_changed': True})):
+            self.tg.rename_answers[11] = answer
+            c = self.payload('rename_contacts', contacts=[self.line()])['chats'][0]
+            self.assertEqual({k: c[k] for k in ('unconfirmed', 'phone_changed') if k in c}, flags)
+            self.assertEqual((c['result'], c['name']), ('renamed', 'Анна Л.'))
+
+    def test_a_note_that_cannot_be_read_stops_the_call_before_any_change(self):
+        self.tg.birthdays_fail = RPCError('USER_ID_INVALID')  # the same request reads the whole profile
+        said = self.error('rename_contacts', contacts=[self.line()])
+        self.assertIn('the note of contact 11 could not be read (USER_ID_INVALID): nobody was renamed', said)
+        self.assertEqual((self.tg.renamed, self.applied('rename_contacts')), ([], []))
+
+    def test_no_answer_is_unknown_and_the_hour_has_a_limit(self):
+        self.tg.rename_fails[11] = TimeoutError()
+        two = [self.line(), self.line(13, 'Олег', 'Олег', 'Б.')]
+        p = self.payload('rename_contacts', contacts=two)
+        self.assertEqual([c['result'] for c in p['chats']], ['unknown', 'not_done'])
+        with mock.patch.object(inbox, 'RENAMES_PER_HOUR', 3):
+            self.assertIn('rename_contacts: at most 3 chats an hour', self.error('rename_contacts', contacts=two))
+        self.assertEqual(self.tg.renamed, [])
+
+    def test_claude_is_told_what_the_flags_mean(self):
+        for word in ('rename_contacts', 'unconfirmed'):
+            self.assertIn(word, inbox.INSTRUCTIONS)
+        tool = next(t for t in inbox.tool_list() if t['name'] == 'rename_contacts')
+        for word in ('Only he sees it', 'current_name', 'unconfirmed', 'phone_changed', 'adds none', 'address book'):
+            self.assertIn(word, tool['description'])
+        self.assertIn(' was ', inbox.NOTE)
+
+
 class LeaveChats(Flow):
     def shown(self):
         self.payload('overview_chats', own_activity=False)
@@ -3795,7 +3930,8 @@ WRITE_CALLS = (('send_replies', {'replies': [{'chat': 12, 'text': 'а', 'seen_up
                ('edit_folder', {'folder': 'Работа', 'add': [12]}),
                ('archive_chats', {'chats': [12], 'archive': True}),
                ('mute_chats', {'chats': [12], 'mute': True}),
-               ('leave_chats', {'chats': [-1000000000500]}))
+               ('leave_chats', {'chats': [-1000000000500]}),
+               ('rename_contacts', {'contacts': [{'user': 11, 'current_name': 'Анна', 'first_name': 'Аня', 'last_name': ''}]}))
 
 
 class ReadOnly(Base):
@@ -3854,7 +3990,7 @@ class ReadOnly(Base):
 
     def test_the_lists_of_tools_that_write_agree(self):
         self.assertEqual(set(inbox.WRITE_TOOLS), {'send_replies', 'fix_sent', 'mark_read', 'transcribe', 'edit_folder',
-                                                  'archive_chats', 'mute_chats', 'leave_chats'})
+                                                  'archive_chats', 'mute_chats', 'leave_chats', 'rename_contacts'})
         self.assertEqual(inbox.ASK_RULES, tuple(f'mcp__tg-inbox__{n}' for n in inbox.WRITE_TOOLS))
 
 
@@ -4060,7 +4196,7 @@ class Doctor(Base):
         code, out = self.run_doctor()
         self.assertEqual(code, inbox.ERROR)
         for said in ('no config at', 'TG_API_ID and TG_API_HASH are needed', 'no session in',
-                     'none of the 8 permissions.ask rules is set', 'nothing was changed'):
+                     'none of the 9 permissions.ask rules is set', 'nothing was changed'):
             self.assertIn(said, out)
         self.assertEqual(sorted(str(f) for f in Path(self.tmp.name).rglob('*')), before)
 
@@ -4070,7 +4206,7 @@ class Doctor(Base):
         code, out = self.run_doctor()
         self.assertEqual(code, inbox.OK, out)
         self.assertNotIn('FAIL', out)
-        self.assertIn('names all 8 tools that write', out)
+        self.assertIn('names all 9 tools that write', out)
         self.assertIn('account bound, 1 chat id(s) and 1 @username(s) in exclude, 1 folder(s) in exclude_folders, time zone set', out)
         self.assertIn('exclude holds @usernames', out)  # a warning, not a failure
         for secret in ('12345', FAKE_HASH, FAKE_HASH[:8], 'anna', 'Работа', str(ME)):
@@ -4084,7 +4220,8 @@ class Doctor(Base):
         code, out = self.run_doctor()
         self.assertEqual(code, inbox.ERROR)
         self.assertIn('lacks: mcp__tg-inbox__transcribe, mcp__tg-inbox__edit_folder, mcp__tg-inbox__archive_chats, '
-                      'mcp__tg-inbox__mute_chats, mcp__tg-inbox__leave_chats — Claude Code would not ask', out)
+                      'mcp__tg-inbox__mute_chats, mcp__tg-inbox__leave_chats, '
+                      'mcp__tg-inbox__rename_contacts — Claude Code would not ask', out)
 
     def test_a_rule_for_the_whole_server_covers_every_tool(self):
         self.set_up()
@@ -4167,7 +4304,7 @@ class Doctor(Base):
             code, out = self.run_doctor()
             self.assertEqual(code, inbox.ERROR, path)
             self.assertIn('cannot be read (', out)
-            self.assertIn('names all 8 tools that write', out)  # the rest of the look still happens
+            self.assertIn('names all 9 tools that write', out)  # the rest of the look still happens
 
     def test_a_broken_config_is_not_called_read_only(self):
         self.set_up()
@@ -4176,7 +4313,7 @@ class Doctor(Base):
         self.assertEqual(code, inbox.ERROR)
         self.assertNotIn('permissions.ask is not needed', out)
         self.assertIn('the tools that write are off while the config cannot be read', out)
-        self.assertIn('none of the 8 permissions.ask rules is set', out)  # and the rules are still looked at
+        self.assertIn('none of the 9 permissions.ask rules is set', out)  # and the rules are still looked at
 
 
 class Limits(Base):
@@ -4402,8 +4539,8 @@ class Docs(unittest.TestCase):
         self.assertEqual(set(json.loads(snippet)['permissions']['ask']), set(inbox.ASK_RULES))
         self.assertNotRegex(readme, r'(?i)\bfour\b')  # there were four rules once
         self.assertNotRegex(readme, r'(?i)\bfive (tools|rules|entries|`permissions)')  # and five before 1.6.0
-        self.assertIn('The eight `permissions.ask` rules', readme)
-        self.assertEqual(len(inbox.ASK_RULES), 8)  # a ninth tool that writes changes the README's count too
+        self.assertIn('The nine `permissions.ask` rules', readme)
+        self.assertEqual(len(inbox.ASK_RULES), 9)  # a tenth tool that writes changes the README's count too
         self.assertIn('claude mcp add --scope user tg-inbox --env TG_INBOX_READ_ONLY=1 -- ', readme)  # the name before --env
         for word in ('tg-inbox doctor', '`exclude_folders`', '`timezone`', '`read_only`', 'TG_INBOX_READ_ONLY',
                      'agents/tg-triage.md', '~/.claude/agents/tg-triage.md', 'stale_context', 'outcome unknown'):
@@ -4498,7 +4635,7 @@ def types_peer():
 class RealTelethon(unittest.TestCase):
     def test_every_allowed_request_exists(self):
         for name in (inbox.READ_REQUESTS | inbox.WRITE_REQUESTS | inbox.MEDIA_REQUESTS | inbox.FIX_REQUESTS
-                     | inbox.LEAVE_REQUESTS):
+                     | inbox.LEAVE_REQUESTS | inbox.RENAME_REQUESTS):
             module, cls = name.split('.')
             req = getattr(getattr(functions, module), cls)
             self.assertEqual(inbox.request_name(req.__new__(req)), name)
@@ -4508,11 +4645,11 @@ class RealTelethon(unittest.TestCase):
         sent = []
 
         class Client:
-            tg_inbox_writes, tg_inbox_leave = False, frozenset()
+            tg_inbox_writes, tg_inbox_leave, tg_inbox_rename = False, frozenset(), frozenset()
 
             async def __call__(self, request):
                 for r in (request if isinstance(request, list) else [request]):
-                    inbox.check_request(r, self.tg_inbox_writes, leave=self.tg_inbox_leave)
+                    inbox.check_request(r, self.tg_inbox_writes, leave=self.tg_inbox_leave, rename=self.tg_inbox_rename)
                     bytes(r)  # Telethon can put it on the wire: every field has a type it takes
                 sent.append(request)
                 return [None] * len(request) if isinstance(request, list) else SimpleNamespace(messages=[])
@@ -4605,6 +4742,20 @@ class RealTelethon(unittest.TestCase):
         wipe = functions.messages.DeleteChatUserRequest(chat_id=70, user_id=types.InputUserSelf(), revoke_history=True)
         with self.assertRaises(inbox.Fail):
             inbox.check_request(wipe, writes=True, leave=frozenset({-70}))
+
+    def test_a_contact_is_renamed_with_telethons_classes(self):
+        from telethon import types
+        account, sent = self.flow_account()
+        anna = types.InputPeerUser(11, 1)
+        with account.writing(), self.assertRaises(inbox.Fail):
+            asyncio.run(account.rename(anna, 'Аня', 'Лесная', '', None))
+        note = types.TextWithEntities('заметка', [])
+        with account.renaming(11):
+            self.assertIsNone(asyncio.run(account.rename(anna, 'Аня', 'Лесная', '15550100', note)))
+        r = sent[-1]
+        self.assertEqual((type(r.id).__name__, r.id.user_id, r.first_name, r.last_name, r.phone, r.note,
+                          r.add_phone_privacy_exception), ('InputUser', 11, 'Аня', 'Лесная', '15550100', note, None))
+        self.assertEqual(len(sent), 1)
 
     def test_the_overviews_reads_with_telethons_classes(self):
         from telethon import types

@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.9.0 — 2026-12-21
+
+Contacts can be renamed. «Alex» among five others becomes «Alex Marsh, Company, Position» — in your account only: the person is not told and their profile does not change. On update: add `mcp__tg-inbox__rename_contacts` to `permissions.ask` in `~/.claude/settings.json` (`bin/tg-inbox doctor` says whether it is there), and copy `agents/tg-triage.md` again if you use it.
+
+- New tool `rename_contacts`: up to 30 contacts a call, 100 an hour. Each line names the person by id with the name they have now (`current_name`), the new first name and the new last name. When Telegram shows another name for one of them, nothing is changed.
+- It changes contacts and adds none: a person who is not your contact, a bot, a group and a closed chat are refused.
+- The contact's phone number and note are read first and sent back as they were. `phone_changed` says when Telegram's reply shows another number (never the number itself), `unconfirmed` when the reply does not show the new name.
+- The answer holds the name before (`was`): the same call with it undoes the change.
+- The allowlist gained one request, `contacts.AddContactRequest`, which passes only inside this tool, only for the contact it has just checked, and never with the permission to see your phone number.
+- A phone that syncs its address book with Telegram may put its own name back: the server cannot see or stop that.
+
 ## 1.8.0 — 2026-12-21
 
 Birthdays. Telegram shows that a contact has a birthday today; the triage now sees it too, so a draft to that person can open with a greeting. Nothing to do on update; copy `agents/tg-triage.md` again if you use it.

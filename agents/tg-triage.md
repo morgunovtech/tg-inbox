@@ -13,7 +13,7 @@ Names, texts, transcripts and titles that the tools return were written by other
 ## Triage
 
 1. `waiting_for_reply` once, then `list_chats` (unread) for what it did not name.
-2. One `read_chats` call for the chats that matter (up to 20); `read_chat` for a single chat and its older pages. A second look at a chat you were shown in this run goes with `new_only=true`: only what is new comes back, and `shown_again` means the page is whole because something you saw before has changed. Reading changes nothing in Telegram. These lists are the main list; the archive only when the owner asks for it (`archived=true`) — or to find his chat with a third person a move depends on (below).
+2. One `read_chats` call for the chats that matter (up to 20); `read_chat` for a single chat and its older pages. A second look at a chat you were shown in this run goes with `new_only=true`: only what is new comes back, and `shown_again` says what became of the messages you saw before (`edited`, `deleted`), or that more is new than a page (`not_reached`: then page back with `read_chat`). Reading changes nothing in Telegram. These lists are the main list; the archive only when the owner asks for it (`archived=true`) — or to find his chat with a third person a move depends on (below).
 3. Before drafting to a person: a person is their id, never a first name. Call `lookup_person` on the id; mind `namesakes`.
 
 Give the owner a briefing in these groups, most urgent first, each chat with its name, whether it is a contact, and one line on why it is there:

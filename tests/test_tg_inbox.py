@@ -982,17 +982,33 @@ class SecondLook(Base):
     def test_a_change_in_what_was_shown_shows_the_page_again(self):
         self.tg.histories[11][-2].edit_date = dt.datetime.now(dt.UTC)
         p = self.look()
-        self.assertEqual((self.ids(p), p['shown_again']), ([101, 102, 103, 104, 105], True))
+        self.assertEqual((self.ids(p), p['shown_again']), ([101, 102, 103, 104, 105], {'edited': [104]}))
         self.assertNotIn('shown_up_to', p)
         self.assertNotIn('shown_again', self.look())  # the edit is shown now
         del self.tg.histories[11][-2]
         p = self.look()
-        self.assertEqual((self.ids(p), p['shown_again'], p['more_before']), ([100, 101, 102, 103, 105], True, 100))
+        self.assertEqual((self.ids(p), p['shown_again'], p['more_before']), ([100, 101, 102, 103, 105], {'deleted': 1}, 100))
 
     def test_more_new_than_a_page_is_a_page_that_says_so(self):
         self.arrives(*range(106, 112))
         p = self.look()
-        self.assertEqual((self.ids(p), p['shown_again'], p['more_before']), (list(range(107, 112)), True, 107))
+        self.assertEqual((self.ids(p), p['shown_again'], p['more_before']), (list(range(107, 112)), {'not_reached': 1}, 107))
+
+    def test_an_edit_far_back_is_in_the_page_whatever_its_limit(self):
+        self.payload('read_chat', chat=11, limit=15)  # 91…105
+        self.arrives(106)
+        self.tg.histories[11][3].edit_date = dt.datetime.now(dt.UTC)  # 93
+        p = self.look()
+        self.assertEqual((self.ids(p), p['shown_again']), (list(range(91, 107)), {'edited': [93]}))
+        self.tg.histories[11][3].edit_date += dt.timedelta(minutes=1)
+        self.assertIn('stale_context', self.error('send_replies', **self.reply(106)))
+
+    def test_the_newest_message_deleted_is_told_once(self):
+        del self.tg.histories[11][-1]
+        self.assertEqual(self.look()['shown_again'], {'deleted': 1})
+        p = self.look()
+        self.assertEqual((p['messages'], p['shown_up_to']), ([], 104))
+        self.assertNotIn('shown_again', p)
 
     def test_a_long_first_look_does_not_outgrow_the_history_limit(self):
         self.tg.histories[11] = [Msg(i, 'ещё') for i in range(1, 106)]
@@ -1000,16 +1016,21 @@ class SecondLook(Base):
         self.assertEqual(self.look()['messages'], [])
         self.arrives(106)
         p = self.look()
-        self.assertEqual((self.ids(p), p['shown_again']), ([102, 103, 104, 105, 106], True))
+        self.assertEqual((self.ids(p), p['shown_again']), ([102, 103, 104, 105, 106], {'not_reached': 1}))
 
-    def test_an_answer_too_long_for_the_rest_proves_only_what_it_shows(self):
+    def test_new_messages_that_do_not_fit_go_on_from_what_was_shown(self):
         self.arrives(106, 107)
         for m in self.tg.histories[11][-2:]:
             m.message = 'о' * 3000
         with mock.patch.object(inbox, 'BATCH_CHARS', inbox.PAGE_OVERHEAD + 4000):
             p = self.look()
-        self.assertEqual((self.ids(p), p['truncated']), ([107], True))
-        self.assertEqual(inbox.read_receipt(11, 107, ME)[:3], (107, 107, 1))
+            self.assertEqual((self.ids(p), p['truncated'], p['seen_up_to'], p['more_after'], p['more_before']),
+                             ([106], True, 106, 106, None))
+            self.assertEqual(inbox.read_receipt(11, 106, ME)[:3], (101, 106, 6))  # no gap, and nothing unseen
+            self.assertIn('newer than #106', self.error('send_replies', **self.reply(106)))
+            self.assertEqual(self.ids(self.look()), [107])
+        self.tg.histories[11][-6].edit_date = dt.datetime.now(dt.UTC)  # 102, of the first look
+        self.assertIn('stale_context', self.error('send_replies', **self.reply(107)))
 
     def test_an_older_page_does_not_move_the_mark_back(self):
         self.payload('read_chat', chat=11, before_id=101, limit=5)
@@ -1047,6 +1068,11 @@ class SecondLook(Base):
         m = self.first['messages'][0]
         self.assertFalse({'sender', 'sender_id'} & set(m), m)
         self.assertEqual(m['from'], 'them')
+
+    def test_a_group_speaking_for_itself_is_still_named(self):
+        self.tg.histories[-1000000000500] = [Msg(805, 'объявление')]  # an anonymous admin: no from_id
+        m = self.payload('read_chat', chat=-1000000000500)['messages'][0]
+        self.assertEqual(m['sender_id'], -1000000000500)
 
 
 class FixSent(Base):

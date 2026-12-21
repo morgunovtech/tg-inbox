@@ -2812,6 +2812,10 @@ class Saved(Base):
             for m in (gone, foreign):
                 self.assertEqual(('quote' in m, m['masked']), (False, True))
         self.assertIn('is withheld', self.error('get_media', chat='me', message_id=782))
+        self.tg.saved_list.append(quoting(786, 782))  # quotes what was withheld for its own quote
+        m = self.payload('read_saved', limit=1)['messages'][0]
+        self.assertEqual((m['id'], 'quote' in m, m['masked']), (786, False, True))
+        self.tg.saved_list.pop()
 
         async def broken(ids):
             raise ConnectionError

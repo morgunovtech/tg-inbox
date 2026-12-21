@@ -3778,7 +3778,8 @@ def quotes_own(m, ctx: Ctx) -> bool:
 
 async def look_at_quoted(ctx: Ctx, msgs: list, entities: dict) -> dict[int, str | None]:
     """{id of a message that quotes another of Saved Messages: why the quoted one is withheld, or None}.
-    One that cannot be looked at — deleted, or Telegram did not answer — is left out: its quote is not shown."""
+    One that cannot be looked at — deleted, or Telegram did not answer — is left out, and so is one that quotes
+    a saved message itself (the chain is not followed): the quote is not shown."""
     asking = {m.id: getattr(m.reply_to, 'reply_to_msg_id', None) for m in msgs if quotes_own(m, ctx)}
     known = {m.id: m for m in msgs}
     missing = sorted({i for i in asking.values() if i and i not in known})
@@ -3790,7 +3791,8 @@ async def look_at_quoted(ctx: Ctx, msgs: list, entities: dict) -> dict[int, str 
         else:
             known.update({i: q for i, q in found.items() if pid(getattr(q, 'peer_id', None)) == ctx.me})
             entities = {**names, **entities}
-    return {i: describe_saved(known[q], entities, ctx).get('withheld') for i, q in asking.items() if q in known}
+    return {i: describe_saved(known[q], entities, ctx).get('withheld') for i, q in asking.items()
+            if q in known and not quotes_own(known[q], ctx)}
 
 
 def describe_saved(m, entities: dict, ctx: Ctx, quoted: dict | None = None) -> dict:

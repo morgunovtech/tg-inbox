@@ -1051,6 +1051,15 @@ class SecondLook(Base):
             self.assertEqual((self.ids(p), p['shown_again']), ([103, 104, 105], {'edited': [105]}))
             self.assertEqual(self.look(limit=15)['messages'], [])
 
+    def test_a_page_with_a_change_does_not_hide_the_hello_before_it(self):
+        self.tg.histories[11] = [Msg(101, 'Привет!', out=True)] + [Msg(i, f'сообщение {i}') for i in range(102, 106)]
+        inbox.SHOWN.clear()
+        self.look(limit=2)
+        self.tg.histories[11][-1].edit_date = dt.datetime.now(dt.UTC)
+        p = self.look(limit=15)
+        self.assertEqual((self.ids(p), p['more_before']), ([104, 105], 104))
+        self.assertTrue(p.get('greeted_today') or p.get('greeted_unchecked'))
+
     def test_everything_shown_deleted_shows_the_latest_there_are(self):
         del self.tg.histories[11][-5:]
         p = self.look()

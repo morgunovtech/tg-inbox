@@ -456,8 +456,9 @@ class FakeTelegram:
             msgs = [m for m in msgs if not before_id or m.id < before_id][-limit:]
         return msgs, {11: ANNA, 12: STRANGER, 777000: CODES, 93372553: FATHER}
 
-    async def search(self, query, peer, limit, archived=False):
+    async def search(self, query, peer, limit, archived=False, since=None):
         self.searched.append((query, peer, limit) + ((archived,) if archived else ()))
+        self.searched_since = since
         msgs = [Msg(105, 'отчёт готов', peer=PeerUser(11)), Msg(901, 'отчёт в канале', peer=PeerChannel(600)),
                 Msg(501, 'отчёт и токен', peer=PeerUser(93372553)), Msg(701, 'отчёт себе', peer=PeerUser(ME))]
         return msgs, {11: ANNA, -1000000000600: NEWS, 93372553: FATHER, ME: SELF}
@@ -516,6 +517,7 @@ class Base(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.tg = FakeTelegram()
         inbox.drop_scan()  # the look at every chat is kept in the module: each test starts without one
+        inbox.SHOWN.clear()  # and so is what this server has shown
 
     def call(self, name, **args):
         async def connect(work):
@@ -927,9 +929,124 @@ class ReadChats(Base):
         self.assertEqual(p['not_read'], [11])
 
     def test_arguments(self):
+        self.assertIn('one of them at a time', self.error('read_chats', chats=[11], unread=True, new_only=True))
         for bad in ([], list(range(1, inbox.BATCH_CHATS + 2)), 11, [True]):
             self.error('read_chats', chats=bad)
         self.error('read_chats', chats=[11], limit=inbox.BATCH_HISTORY + 1)
+
+
+class SecondLook(Base):
+    """new_only: a second look in one session shows what came since, and proves the whole read."""
+
+    def setUp(self):
+        super().setUp()
+        self.tg.histories[11] = [Msg(i, f'сообщение {i}') for i in range(90, 106)]
+        self.first = self.look(new_only=False)
+
+    def look(self, **args):
+        return self.payload('read_chats', **{'chats': [11], 'limit': 5, 'new_only': True, **args})['chats'][0]
+
+    def arrives(self, *ids, **more):
+        new = [Msg(i, f'новое {i}', **more) for i in ids]
+        self.tg.histories[11] += new
+        self.tg._dialog(11).message, self.tg._dialog(11).dialog.top_message = new[-1], new[-1].id
+
+    def ids(self, chat):
+        return [m['id'] for m in chat['messages']]
+
+    def reply(self, up_to):
+        return {'replies': [{'chat': 11, 'text': 'Да', 'seen_up_to': up_to}]}
+
+    def test_nothing_new_repeats_nothing_and_still_opens_a_reply(self):
+        p = self.look()
+        self.assertEqual((p['messages'], p['shown_up_to'], p['seen_up_to'], p['more_before']), ([], 105, 105, None))
+        self.assertNotIn('shown_again', p)
+        self.payload('send_replies', **self.reply(105))
+
+    def test_only_what_came_since(self):
+        self.arrives(106, 107)
+        p = self.look()
+        self.assertEqual((self.ids(p), p['shown_up_to'], p['seen_up_to']), ([106, 107], 105, 107))
+        self.assertEqual(inbox.read_receipt(11, 107, ME)[:3], (101, 107, 7))  # the first look and this one, as one read
+        self.assertEqual(self.look()['messages'], [])
+
+    def test_a_reply_after_it_answers_for_the_messages_shown_first(self):
+        self.arrives(106)
+        self.look()
+        self.tg.histories[11][-3].edit_date = dt.datetime.now(dt.UTC)
+        self.assertIn('stale_context', self.error('send_replies', **self.reply(106)))
+        del self.tg.histories[11][-3]
+        self.assertIn('stale_context', self.error('send_replies', **self.reply(106)))
+        self.assertEqual(self.tg.sent, [])
+
+    def test_a_change_in_what_was_shown_shows_the_page_again(self):
+        self.tg.histories[11][-2].edit_date = dt.datetime.now(dt.UTC)
+        p = self.look()
+        self.assertEqual((self.ids(p), p['shown_again']), ([101, 102, 103, 104, 105], True))
+        self.assertNotIn('shown_up_to', p)
+        self.assertNotIn('shown_again', self.look())  # the edit is shown now
+        del self.tg.histories[11][-2]
+        p = self.look()
+        self.assertEqual((self.ids(p), p['shown_again'], p['more_before']), ([100, 101, 102, 103, 105], True, 100))
+
+    def test_more_new_than_a_page_is_a_page_that_says_so(self):
+        self.arrives(*range(106, 112))
+        p = self.look()
+        self.assertEqual((self.ids(p), p['shown_again'], p['more_before']), (list(range(107, 112)), True, 107))
+
+    def test_a_long_first_look_does_not_outgrow_the_history_limit(self):
+        self.tg.histories[11] = [Msg(i, 'ещё') for i in range(1, 106)]
+        self.payload('read_chat', chat=11, limit=inbox.HISTORY_MAX)
+        self.assertEqual(self.look()['messages'], [])
+        self.arrives(106)
+        p = self.look()
+        self.assertEqual((self.ids(p), p['shown_again']), ([102, 103, 104, 105, 106], True))
+
+    def test_an_answer_too_long_for_the_rest_proves_only_what_it_shows(self):
+        self.arrives(106, 107)
+        for m in self.tg.histories[11][-2:]:
+            m.message = 'о' * 3000
+        with mock.patch.object(inbox, 'BATCH_CHARS', inbox.PAGE_OVERHEAD + 4000):
+            p = self.look()
+        self.assertEqual((self.ids(p), p['truncated']), ([107], True))
+        self.assertEqual(inbox.read_receipt(11, 107, ME)[:3], (107, 107, 1))
+
+    def test_an_older_page_does_not_move_the_mark_back(self):
+        self.payload('read_chat', chat=11, before_id=101, limit=5)
+        self.assertEqual(self.look()['messages'], [])
+
+    def test_a_chat_not_shown_here_is_read_as_usual(self):
+        self.assertEqual(self.ids(self.first), [101, 102, 103, 104, 105])
+        inbox.SHOWN.clear()  # another session: its server has shown nothing, whatever the journal holds
+        p = self.look()
+        self.assertEqual(self.ids(p), [101, 102, 103, 104, 105])
+        self.assertFalse({'shown_up_to', 'shown_again'} & set(p))
+
+    def test_what_was_shown_long_ago_or_to_another_account_is_shown_again(self):
+        hours = inbox.READ_HOURS * 3600
+        when, got = inbox.SHOWN[ME, 11]
+        self.look()
+        self.assertEqual(inbox.SHOWN[ME, 11][0], when)  # a look that repeated nothing does not make the first one newer
+        self.assertIsNone(inbox.shown_before(2000, 11))
+        inbox.SHOWN[ME, 11] = (when - hours, got)
+        self.assertEqual(len(self.look()['messages']), 5)
+
+    def test_a_chat_left_for_the_next_call_was_not_shown(self):
+        with mock.patch.object(inbox, 'BATCH_CHARS', 10):
+            p = self.payload('read_chats', chats=[11, 12], new_only=True)
+        self.assertEqual(p['not_read'], [12])
+        self.assertNotIn((ME, 12), inbox.SHOWN)
+
+    def test_the_day_is_still_looked_through_for_a_greeting(self):
+        self.tg.histories[11][-1] = Msg(105, 'Привет!', out=True)
+        self.look()
+        self.arrives(106)
+        self.assertTrue(self.look()['greeted_today'])
+
+    def test_a_private_chat_names_its_person_once(self):
+        m = self.first['messages'][0]
+        self.assertFalse({'sender', 'sender_id'} & set(m), m)
+        self.assertEqual(m['from'], 'them')
 
 
 class FixSent(Base):
@@ -1045,6 +1162,21 @@ class Search(Base):
         p = self.payload('search_messages', query='отчёт')
         self.assertEqual([(m['chat'], m['id']) for m in p['messages']], [(11, 105)])
         self.assertIsNone(self.tg.searched[-1][1])
+
+    def test_a_search_of_the_last_days(self):
+        real = self.tg.search
+
+        async def search(*a):
+            msgs, entities = await real(*a)
+            return [*msgs, Msg(50, 'старый отчёт', peer=PeerUser(11), ago=dt.timedelta(days=8))], entities
+        self.tg.search = search
+        ids = lambda **a: [m['id'] for m in self.payload('search_messages', query='отчёт', **a)['messages']]
+        self.assertEqual(ids(), [105, 50])
+        self.assertIsNone(self.tg.searched_since)
+        self.assertEqual(ids(days=7), [105])
+        self.assertAlmostEqual((dt.datetime.now(dt.UTC) - self.tg.searched_since).total_seconds(), 7 * 86400, delta=60)
+        self.assertNotIn(50, ids(days=7, chat=11))  # one chat's search has no date of its own: filtered here
+        self.error('search_messages', query='отчёт', days=0)
 
 
 class SendReplies(Sending):

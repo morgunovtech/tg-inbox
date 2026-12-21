@@ -2621,7 +2621,8 @@ async def t_read_chats(ctx: Ctx, chats: list, limit: int = 15, unread: bool = Fa
         size += len(json.dumps(rec, ensure_ascii=False))
         if out and size > BATCH_CHARS:
             if 'error' not in rec:
-                ctx.seen.pop(rec['chat'], None)  # not shown: no proof of a read
+                ctx.seen.pop(rec['chat'], None)
+                ctx.emptied.discard(rec['chat'])  # not shown: no proof of a read
             mark_namesakes(out)
             return {'chats': out, 'not_read': chats[i:]}
         out.append(rec)
@@ -3628,7 +3629,7 @@ TOOLS = {
                        'rest comes with new_only once more). shown_again says why messages are repeated: edited (ids) '
                        'or deleted (how many) among those shown before — all of them come again; not_reached: more is '
                        'new than a page, the latest messages come as in a first read, and a reply answers for them '
-                       'alone. A chat not shown before is read as usual.' + UNTRUSTED_FIELDS,
+                       'alone. A chat not shown before is read as usual; pages read by a cursor in between may come again.' + UNTRUSTED_FIELDS,
         'schema': {'chats': {'type': 'array', 'minItems': 1, 'maxItems': BATCH_CHATS, 'items': CHAT_SCHEMA},
                    'limit': {'type': 'integer', 'default': 15, 'minimum': 1, 'maximum': BATCH_HISTORY,
                              'description': 'messages of each chat'},

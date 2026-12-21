@@ -1078,6 +1078,13 @@ class SecondLook(Base):
         self.assertEqual(p['messages'], [])
         self.assertNotIn('shown_again', p)
 
+    def test_an_emptied_chat_that_did_not_fit_is_still_told(self):
+        self.tg.histories[11] = []
+        with mock.patch.object(inbox, 'BATCH_CHARS', 10):
+            left = self.payload('read_chats', chats=[12, 11], limit=5, new_only=True)
+        self.assertIn(11, left['not_read'])
+        self.assertEqual(self.look()['shown_again'], {'deleted': 5})
+
     def test_a_changed_page_from_the_first_message_has_nothing_before_it(self):
         self.tg.histories[11] = [Msg(i, f'сообщение {i}') for i in range(101, 106)]
         self.tg.histories[11][-1].edit_date = dt.datetime.now(dt.UTC)

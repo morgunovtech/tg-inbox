@@ -2033,6 +2033,14 @@ async def story_authors(ctx: Ctx, hidden: bool) -> tuple[list[tuple], dict]:
         entity = a[2]
         if a[1] == ctx.me:
             continue
+        if getattr(entity, 'min', None):  # a record cut short: «not a contact» in it proves nothing
+            try:
+                entity = await ctx.tg.entity(a[0]) if a[0] is not None else None
+            except Exception:  # noqa: BLE001 — whatever the reason, the whole record was not seen
+                entity = None
+            if entity is None and not closes_by_contact(ctx.config):
+                entity = a[2]
+            a = (a[0], a[1], entity, a[3])
         if entity is None or kind_of(entity) == 'gone':
             unnamed += 1
         elif closed(entity, ctx.me, ctx.config):
@@ -4201,7 +4209,7 @@ TOOLS = {
                        'bots, each with how many — or, with hidden=true, whose are hidden. Only authors with a story '
                        'up now are in either list; his own stories are in neither. authors is the whole count, '
                        'next_offset continues the page. closed_skipped: authors closed to tg-inbox, left out; '
-                       'stories_unchecked: authors Telegram did not name; scan_limit_reached: the list goes on past '
+                       'stories_unchecked: authors Telegram did not name, or not fully enough to tell; scan_limit_reached: the list goes on past '
                        'what was read. Marks no story as viewed, changes nothing.' + UNTRUSTED_FIELDS,
         'schema': {'hidden': {'type': 'boolean', 'default': False, 'description': 'true: the hidden authors instead'},
                    'limit': {'type': 'integer', 'minimum': 1, 'maximum': LIST_MAX, 'default': 100},
@@ -4545,11 +4553,15 @@ def _permission_checks(say) -> None:
         say('fail', f'permissions.ask in {path} lacks: ' + ', '.join(missing)
             + ' — Claude Code would not ask before these')
     if standing:
-        say('warn', f'permissions.ask in {path} leaves out ' + ', '.join(standing) + ': Claude Code may run it without '
-                    'asking you. Right if you gave a standing yes to it (README, «Hiding stories by itself»); else add it')
+        allowed = allow & (whole | set(standing))
+        say('warn', f'permissions.ask in {path} leaves out ' + ', '.join(standing) + ': '
+                    + ('permissions.allow lets it run without asking you. ' if allowed else
+                       'whether you are asked is up to the permission mode, and a run with nobody at the keyboard may '
+                       'be refused. ')
+                    + 'Right if you gave a standing yes to it (README, «Hiding stories by itself»); else add it')
     if not missing and not standing:
         say('ok', f'permissions.ask in {path} names all {len(ASK_RULES)} tools that write')
-    loose = sorted(allow & (whole | set(ASK_RULES)))
+    loose = sorted(allow & (whole | set(ASK_RULES)) - set(standing))
     if loose:
         say('warn', 'permissions.allow names ' + ', '.join(loose) + ': an ask rule still wins, but remove it — '
                     'one rule fewer to rely on')

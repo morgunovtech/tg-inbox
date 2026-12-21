@@ -4083,6 +4083,25 @@ class Stories(Flow):
                 self.assertEqual({c['chat'] for c in p['chats']}, {NEWS_ID, 12})
         self.assertEqual({peer for _, peer in self.tg.flow}, {NEWS_ID, 12})
 
+    def test_a_record_cut_short_is_read_whole_before_it_is_called_open(self):
+        write_config({'account_id': ME, 'exclude_folders': ['Близкие']})
+        self.tg.filters.append(DialogFilter('Близкие', contacts=True, id=9))
+        cut = User(11, 'Анна')  # Анна is a contact; a 'min' record does not say so
+        cut.min = True
+        self.tg.story_list = [(cut, 1), (STRANGER, 1)]
+        p = self.payload('hide_stories', hide=True)
+        self.assertEqual(([c['chat'] for c in p['chats']], p['closed_skipped']), ([12], 1))
+        self.tg.hidden_ids.clear()
+
+        async def gone(peer):
+            raise ValueError('not met')
+        with mock.patch.object(self.tg, 'entity', gone):
+            p = self.payload('hide_stories', hide=True)
+            self.assertEqual(([c['chat'] for c in p['chats']], p['stories_unchecked']), ([12], 1))
+            self.tg.hidden_ids.clear()
+            write_config({'account_id': ME})  # nobody is closed by being a contact: the short record is enough
+            self.assertEqual([c['chat'] for c in self.payload('list_stories')['chats']], [11, 12])
+
     def test_over_one_calls_size_the_rest_is_named(self):
         with mock.patch.object(inbox, 'FLOW_MAX', 2):
             p = self.payload('hide_stories', hide=True)
@@ -4523,8 +4542,14 @@ class Doctor(Base):
         self.settings(permissions={'ask': [r for r in inbox.ASK_RULES if r != 'mcp__tg-inbox__hide_stories']})
         code, out = self.run_doctor()
         self.assertEqual(code, inbox.OK, out)
-        self.assertIn('leaves out mcp__tg-inbox__hide_stories: Claude Code may run it without asking you', out)
+        self.assertIn('leaves out mcp__tg-inbox__hide_stories: whether you are asked is up to the permission mode', out)
         self.assertNotIn('names all', out)
+        ask = [r for r in inbox.ASK_RULES if r != 'mcp__tg-inbox__hide_stories']
+        self.settings(permissions={'ask': ask, 'allow': ['mcp__tg-inbox__hide_stories']})
+        code, out = self.run_doctor()
+        self.assertEqual(code, inbox.OK, out)
+        self.assertIn('permissions.allow lets it run without asking you', out)
+        self.assertNotIn('an ask rule still wins', out)  # there is none for it, and the allow rule is wanted
         self.assertEqual(inbox.STANDING_RULES, ('mcp__tg-inbox__hide_stories',))  # a second one is a decision, not a slip
 
     def test_a_rule_for_the_whole_server_covers_every_tool(self):

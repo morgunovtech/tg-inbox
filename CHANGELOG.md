@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.12.0 — 2026-12-21
+
+Saved Messages can be sorted. They were closed to every tool; now you can open them, so that Claude goes through them with you, puts what is worth keeping into your notes, lists and files, and deletes what was moved. They stay closed unless you set `"saved_messages": true` in the config (README, «Saved Messages», says what that means). On update: add `mcp__tg-inbox__delete_saved` to `permissions.ask` in `~/.claude/settings.json` (`bin/tg-inbox doctor` says whether it is there), and copy `agents/tg-triage.md` again if you use it.
+
+- New tool `read_saved`: Saved Messages page by page, with what sorting needs — addresses hidden behind words and on buttons (`links`), the page behind a link (`preview`), the channel post a message came from (`source`), a location (`place`), the size of a file, the files of one post (`album`). `masked`, `cut` and `withheld` mark a message that is not shown whole.
+- New tool `delete_saved`: up to 50 messages a call, 300 an hour, no undo. Only messages `read_saved` showed whole in the last 48 hours, only in Saved Messages, and none that was edited since; after the request it looks which are gone.
+- `get_media` takes `chat: "me"` for a file in Saved Messages. A key or a certificate (`.pfx`, `.p12`, `.pem`, `.kdbx`…) is refused.
+- `list_chats`, `overview_chats`, `search_messages` and `read_chat` leave Saved Messages out as before, open or not.
+- The allowlist gained no request: reading uses the ones the other tools use, and `messages.DeleteMessagesRequest`, until now only for `fix_sent`, passes inside `delete_saved` only for the ids it has checked.
+
 ## 1.11.0 — 2026-12-21
 
 Stories off the top of the chat list. Claude can hide the stories of the authors you name, or of everyone shown there now, and put them back. On update: add `mcp__tg-inbox__hide_stories` to `permissions.ask` in `~/.claude/settings.json` (`bin/tg-inbox doctor` says whether it is there), and copy `agents/tg-triage.md` again if you use it.

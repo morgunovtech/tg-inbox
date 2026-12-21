@@ -696,7 +696,7 @@ def clean(text: str | None, limit: int = TEXT_MAX, one_line: bool = False) -> st
             out.append(' ' if one_line else ch)
         elif code in _JOINERS and _joined(text, i):
             out.append(ch)
-        elif code in _BIDI or code in (0x2028, 0x2029) or unicodedata.category(ch) in ('Cc', 'Cf', 'Co', 'Cn'):
+        elif code in _BIDI or code in (0x2028, 0x2029) or unicodedata.category(ch) in ('Cc', 'Cf', 'Co', 'Cn', 'Cs'):
             out.append(f'\\u{code:04x}' if code <= 0xFFFF else f'\\U{code:08x}')
         else:
             out.append(ch)
@@ -2006,7 +2006,7 @@ def can_be_given_back(first: str, last: str) -> bool:
 
 async def t_rename_contacts(ctx: Ctx, contacts: list) -> dict:
     """Gives contacts other names, in the owner's own account: nobody else sees them."""
-    targets, want, was, answers, flags = [], {}, {}, {}, {}
+    targets, want, was, phones, answers, flags = [], {}, {}, {}, {}, {}
     for c in contacts:  # every contact is checked before any is renamed
         peer = await resolve_user(ctx, c['user'])
         entity = await ctx.tg.entity(peer)
@@ -2032,14 +2032,18 @@ async def t_rename_contacts(ctx: Ctx, contacts: list) -> dict:
         return getattr(await ctx.tg.full_user(t[0]), 'note', None)
 
     async def act(t):
-        try:  # right before the request: it replaces the whole contact, and the owner may have just edited the note
+        try:  # right before the request: it replaces the whole contact, or adds one the owner has just deleted
             note = await note_of(t)
+            now = await ctx.tg.entity(t[0])
         except Exception as e:  # nothing was sent yet: never an unknown outcome
             if stops_the_call(e) and not_applied(e):
                 raise
             raise Fail(ERROR, f'the contact\'s note could not be read ({telegram_code(e)}): not renamed') from None
+        if not getattr(now, 'contact', False) or names_of(now) != was[t[1]]:
+            raise Fail(REFUSED, 'the contact was changed or deleted since the check: not renamed. Look with lookup_person')
+        phones[t[1]] = getattr(now, 'phone', None) or ''
         with ctx.tg.renaming(t[1]):
-            answers[t[1]] = await ctx.tg.rename(t[0], *want[t[1]], getattr(t[2], 'phone', None) or '', note)
+            answers[t[1]] = await ctx.tg.rename(t[0], *want[t[1]], phones[t[1]], note)
         try:
             if await note_of(t) != note:
                 flags[t[1]] = 'note_changed'
@@ -2053,7 +2057,6 @@ async def t_rename_contacts(ctx: Ctx, contacts: list) -> dict:
 
     out = await change_chats(ctx, 'rename_contacts', targets, lambda t: want[t[1]] != was[t[1]], act, 'renamed',
                              RENAMES_PER_HOUR, {}, more)
-    phones = {t[1]: getattr(t[2], 'phone', None) or '' for t in targets}
     for item in out['chats']:
         if item['result'] != 'renamed':
             continue
@@ -3665,7 +3668,7 @@ def _renames(v, name):
             raise Fail(REFUSED, f'each of {name} has user, current_name, first_name and last_name')
         if not isinstance(c['current_name'], str) or not c['current_name']:
             raise Fail(REFUSED, 'current_name is the name as lookup_person shows it')
-        out.append({'user': _chat(c['user'], 'user'), 'current_name': c['current_name'],
+        out.append({'user': _int(c['user'], 'user (the id, as lookup_person gives it)', 1, 10**15), 'current_name': c['current_name'],
                     'first_name': _person_name(c['first_name'], 'first_name'),
                     'last_name': _person_name(c['last_name'], 'last_name', empty=True)})
     return out
@@ -4043,8 +4046,8 @@ TOOLS = {
         'run': t_rename_contacts, 'writes': True, 'required': ['contacts'],
         'description': f'Gives up to {RENAME_MAX} of the owner\'s contacts another name. Only he sees it: the person '
                        'is not told and their own profile does not change. Only after his yes to exactly this list, '
-                       'each line with the name now and the new one. user is the id (or @username), never a first '
-                       'name; current_name is the name lookup_person shows now — a contact whose name is another '
+                       'each line with the name now and the new one. user is the id lookup_person gave, never a '
+                       'first name or an @username (it can pass to another person); current_name is the name lookup_person shows now — a contact whose name is another '
                        'one stops the call before anything is changed. Refused: a person who is not a contact '
                        '(tg-inbox adds none), a bot, a group, a closed chat. The contact\'s phone number and note '
                        'go back as they were. Per contact: result — renamed, unchanged, failed, unknown, '
@@ -4061,7 +4064,7 @@ TOOLS = {
             'items': {'type': 'object', 'additionalProperties': False,
                       'required': ['user', 'current_name', 'first_name', 'last_name'],
                       'properties': {
-                          'user': CHAT_SCHEMA,
+                          'user': {'type': 'integer', 'minimum': 1, 'description': 'the user id'},
                           'current_name': {'type': 'string', 'description': 'the whole name as lookup_person shows it now'},
                           'first_name': {'type': 'string', 'minLength': 1, 'maxLength': PERSON_NAME_MAX},
                           'last_name': {'type': 'string', 'maxLength': PERSON_NAME_MAX,

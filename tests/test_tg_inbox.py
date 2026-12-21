@@ -3782,17 +3782,17 @@ class RenameContacts(Flow):
 
     def test_who_is_never_renamed(self):
         for user, now, words in ((12, 'Незнакомец', 'is not a contact'), (14, 'Some', 'is not a person'),
-                                 (FAMILY_ID, 'Семья', 'is not a person'), (777000, 'Telegram', 'never shown'),
-                                 (ME, 'Я', 'never shown'), ('cmo_person', CMO.first_name, 'is not a contact')):
+                                 (FAMILY_ID, 'Семья', 'user'), (777000, 'Telegram', 'never shown'),
+                                 (ME, 'Я', 'never shown'), ('anna', 'Анна Л.', 'user')):
             self.assertIn(words, self.error('rename_contacts', contacts=[self.line(user, now)]), user)
-        self.assertIn('named twice', self.error('rename_contacts', contacts=[self.line(), self.line('anna')]))
+        self.assertIn('named twice', self.error('rename_contacts', contacts=[self.line(), self.line()]))
         write_config({'account_id': ME, 'exclude': [11]})
         self.assertIn('never shown', self.error('rename_contacts', contacts=[self.line()]))
         self.assertEqual(self.tg.renamed, [])
 
     def test_a_name_telegram_would_cut_or_nobody_can_see_is_refused(self):
         for bad, words in (({'first': ''}, '1 to 64'), ({'first': ' '}, '1 to 64'), ({'last': 'я' * 65}, '0 to 64'),
-                           ({'last': 'а\u202eб'}, 'invisible'), ({'last': 'а\nб'}, 'one line'), ({'first': '\u3164'}, 'invisible'),
+                           ({'last': 'а\u202eб'}, 'invisible'), ({'last': 'а\nб'}, 'one line'), ({'first': '\u3164'}, 'invisible'), ({'first': '\ud800'}, 'invisible'),
                            ({'last': 'а\u2800'}, 'invisible'), ({'first': '\u0301'}, 'invisible'), ({'first': 5}, 'is text')):
             self.assertIn(words, self.error('rename_contacts', contacts=[self.line(**bad)]), bad)
         short = self.line()
@@ -3839,6 +3839,24 @@ class RenameContacts(Flow):
         self.tg.full_users = Notes(TimeoutError(), None, None)  # nothing was sent for the first: not an unknown outcome
         p = self.payload('rename_contacts', contacts=[self.line(), self.line(13, 'Олег', 'Олег', 'Б.')])
         self.assertEqual([c['result'] for c in p['chats']], ['failed', 'renamed'])
+
+    def test_a_contact_is_checked_again_right_before_the_change(self):
+        entity, seen = self.tg.entity, []
+        for change, sent in (({'contact': False}, None), ({'last_name': 'Другая'}, None), ({'phone': '15550199'}, '15550199')):
+            seen.clear()
+            self.tg.renamed.clear()
+
+            async def changed(peer, change=change):  # the first look is the check of the whole list
+                seen.append(peer)
+                user = await entity(peer)
+                return SimpleNamespace(**{**vars(user), 'first_name': user.first_name, 'last_name': user.last_name,
+                                          'phone': user.phone, **change}) if len(seen) == 2 else user
+
+            with mock.patch.object(self.tg, 'entity', changed):
+                c = self.payload('rename_contacts', contacts=[self.line()])['chats'][0]
+            self.assertEqual([r[3] for r in self.tg.renamed], [sent] if sent else [], change)
+            self.assertEqual(c['result'], 'renamed' if sent else 'failed')
+            self.assertNotIn('phone_changed', c)
 
     def test_an_old_name_the_same_call_cannot_give_back_is_flagged(self):
         for first, last in (('Анна\u200e', ''), ('Анна  Б.', ''), ('', 'Л.')):

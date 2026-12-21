@@ -1239,10 +1239,21 @@ class Telegram:
         return msgs, _entities_of(msgs)
 
     async def saved(self, limit: int, before_id: int | None) -> tuple:
-        """(Saved Messages oldest first, {id: entity}, how many there are in all or None)."""
-        got = await self.client.get_messages(SELF, limit=limit, offset_id=before_id or 0)
-        msgs = list(reversed(got))
-        return msgs, _entities_of(msgs), getattr(got, 'total', None)
+        """(Saved Messages oldest first, {id: entity}, how many there are in all or None). The request itself,
+        not get_messages: Telethon keeps no entity of the chat a message was saved from."""
+        from telethon import functions, types
+        r = await self.client(functions.messages.GetHistoryRequest(
+            peer=types.InputPeerSelf(), offset_id=before_id or 0, offset_date=None, add_offset=0, limit=limit,
+            max_id=0, min_id=0, hash=0))
+        msgs = [m for m in reversed(r.messages) if type(m).__name__ != 'MessageEmpty']
+        return msgs, {pid(e): e for e in [*r.users, *r.chats]}, getattr(r, 'count', None) or len(r.messages)
+
+    async def saved_by_ids(self, ids: list[int]) -> tuple:
+        """({id: message}, {id: entity}): messages_by_id with everyone the messages name."""
+        from telethon import functions, types
+        r = await self.client(functions.messages.GetMessagesRequest(id=[types.InputMessageID(i) for i in ids]))
+        return ({m.id: m for m in r.messages if type(m).__name__ != 'MessageEmpty'},
+                {pid(e): e for e in [*r.users, *r.chats]})
 
     async def clear(self, ids: list[int]) -> None:
         """Deletes messages of Saved Messages. The request takes bare ids and no chat: the caller has
@@ -3716,14 +3727,56 @@ def open_saved(ctx: Ctx) -> None:
     ctx.chats.append(ctx.me)
 
 
-async def saved_by_id(ctx: Ctx, ids: list[int]) -> dict:
-    """{id: message} of those that are there. An id names a message of any private chat or small
+async def saved_by_id(ctx: Ctx, ids: list[int]) -> tuple[dict, dict]:
+    """({id: message} of those that are there, {id: entity}). An id names a message of any private chat or small
     group of the account, so one that is not in Saved Messages stops the call."""
-    found = await ctx.tg.messages_by_id(ids)
+    found, entities = await ctx.tg.saved_by_ids(ids)
     foreign = sorted(i for i, m in found.items() if pid(getattr(m, 'peer_id', None)) != ctx.me)
     if foreign:
         raise Fail(REFUSED, 'not in Saved Messages: ' + ', '.join(f'#{i}' for i in foreign))
-    return found
+    return found, entities
+
+
+HIDDEN_AUTHOR = 2666000  # saved_peer_id of every forward whose author hid the account: nobody's id
+
+
+def sources_of(m) -> set[int]:
+    """Every chat a saved message comes from or quotes: its author, the chat it was saved from (another
+    one, when a member's message was saved from a group), and the same of the message it answers."""
+    reply = getattr(m, 'reply_to', None)
+    peers = [getattr(m, 'saved_peer_id', None), getattr(reply, 'reply_to_peer_id', None), getattr(reply, 'peer', None)]
+    for fwd in (getattr(m, 'fwd_from', None), getattr(reply, 'reply_from', None)):
+        peers += [getattr(fwd, k, None) for k in ('from_id', 'saved_from_peer', 'saved_from_id')]
+    return {pid(p) for p in peers} - {None, HIDDEN_AUTHOR}
+
+
+def closed_source(m, entities: dict, ctx: Ctx) -> str | None:
+    """Why a saved message is withheld, or None. A source Telegram did not name, or named too briefly to
+    say whether it is a contact, stays closed while the config closes chats by such a rule."""
+    config, unsure = ctx.config, False
+    for i in sources_of(m) - {ctx.me}:
+        e = entities.get(i)
+        if i in CLOSED_IDS or i in config['exclude_ids'] or \
+                (e is not None and closed(e, ctx.me, config) in ('closed', 'excluded')):
+            return 'it comes from a closed chat'
+        if e is None:
+            unsure = unsure or bool(config['exclude_names'] or config.get('exclude_rules'))
+        elif getattr(e, 'min', None):
+            unsure = unsure or closes_by_contact(config)
+    return 'Telegram did not name where it comes from: it may be a closed chat' if unsure else None
+
+
+def describe_saved(m, entities: dict, ctx: Ctx) -> dict:
+    d = describe(m, ctx.me, entities, ctx.me, ctx.config)
+    why = d.get('withheld') or closed_source(m, entities, ctx)
+    return {'id': d['id'], 'date': d['date'], 'text': '', 'withheld': why} if why else d
+
+
+def buttons_of(m) -> list:
+    """The buttons that hold something outside Telegram too: an address, or a text to copy."""
+    return [b for row in getattr(getattr(m, 'reply_markup', None), 'rows', None) or []
+            for b in getattr(row, 'buttons', None) or []
+            if getattr(b.type, 'url', None) or getattr(b.type, 'copy_text', None)]
 
 
 def links_of(m) -> list[dict]:
@@ -3734,9 +3787,10 @@ def links_of(m) -> list[dict]:
         if type(e).__name__ == 'MessageEntityTextUrl':
             words = raw[e.offset * 2:(e.offset + e.length) * 2].decode('utf-16-le', 'replace')
             out.append({'text': safe_name(words), 'url': safe_text(e.url)})
-    for row in getattr(getattr(m, 'reply_markup', None), 'rows', None) or []:
-        out += [{'text': safe_name(getattr(b, 'text', None)), 'url': safe_text(b.url), 'button': True}
-                for b in getattr(row, 'buttons', None) or [] if getattr(b, 'url', None)]
+    for b in buttons_of(m):
+        out.append({'text': safe_name(b.text), 'button': True,
+                    **{name: safe_text(getattr(b.type, k)) for name, k in (('url', 'url'), ('copy', 'copy_text'))
+                       if getattr(b.type, k, None)}})
     return out
 
 
@@ -3749,14 +3803,56 @@ def place_of(m) -> dict | None:
             **{k: safe_name(getattr(media, k)) for k in ('title', 'address') if getattr(media, k, None)}}
 
 
+def quote_of(m, entities: dict) -> dict:
+    """What a saved message quotes, and whose words they are."""
+    reply = getattr(m, 'reply_to', None)
+    if not getattr(reply, 'quote_text', None):
+        return {}
+    fwd = getattr(reply, 'reply_from', None)
+    source = entities.get(pid(getattr(fwd, 'from_id', None)) or pid(getattr(reply, 'reply_to_peer_id', None)))
+    name = display_name(source) if source is not None else safe_name(getattr(fwd, 'from_name', None))
+    return {'quote': safe_text(reply.quote_text), **({'quote_from': name} if name else {})}
+
+
+def shown_whole(m, ctx: Ctx) -> bool:
+    """Whether saved_record says everything a saved message holds, so that a copy of it is a copy: no
+    secret masked and no name cut in what it shows, and nothing it does not show at all."""
+    def same(x, name: bool) -> bool:
+        return (safe_name(x) if name else safe_text(x)) == clean(x, sys.maxsize, one_line=name)
+
+    media, reply = getattr(m, 'media', None), getattr(m, 'reply_to', None)
+    page, buttons = getattr(media, 'webpage', None), buttons_of(m)
+    texts = [getattr(m, 'message', None), getattr(reply, 'quote_text', None), getattr(page, 'url', None),
+             *(getattr(e, 'url', None) for e in getattr(m, 'entities', None) or []),
+             *(getattr(b.type, k, None) for b in buttons for k in ('url', 'copy_text'))]
+    names = [file_name(m), *(b.text for b in buttons)]
+    place = place_of(m)
+    if place:
+        names += [getattr(media, k, None) for k in ('title', 'address')]
+    if not all(same(x, False) for x in texts if x) or not all(same(x, True) for x in names if x):
+        return False
+    # the page's own words may be cut — the page is at its address — but not masked
+    if any(safe_name(x) != clean(x, NAME_MAX, one_line=True)
+           for x in (getattr(page, 'title', None), getattr(page, 'description', None)) if x):
+        return False
+    if media_kind(m) not in (None, 'sticker', 'dice', *FILE_KINDS) and not place:
+        return False  # a contact, a poll, a to-do list…: said by its kind only
+    if getattr(m, 'rich_message', None) is not None or getattr(m, 'action', None) is not None:
+        return False
+    elsewhere = pid(getattr(reply, 'reply_to_peer_id', None)) not in (None, ctx.me) or \
+        getattr(reply, 'reply_from', None) is not None
+    return not (getattr(reply, 'reply_media', None) is not None or getattr(reply, 'quote_rich', None) or
+                getattr(reply, 'story_id', None) or elsewhere and not getattr(reply, 'quote_text', None))
+
+
 def saved_record(m, entities: dict, ctx: Ctx) -> dict:
-    """describe() of a saved message, with what sorting it needs: hidden links, the page behind
-    a link, the post it came from, a place, the file. `masked`: not all of it is shown."""
-    d = describe(m, ctx.me, entities, ctx.me, ctx.config)
-    for key in ('from', 'sender', 'sender_id', 'sender_username', 'unplayed'):  # everything here is his own chat's
-        d.pop(key, None)
+    """describe() of a saved message, with what sorting it needs: hidden links, the page behind a
+    link, the post it came from, a quote, a place, the file. `masked`: not all of it is shown."""
+    d = describe_saved(m, entities, ctx)
     if d.get('withheld'):
         return d
+    for key in ('from', 'sender', 'sender_id', 'sender_username', 'unplayed'):  # everything here is his own chat's
+        d.pop(key, None)
     links = links_of(m)
     if links:
         d['links'] = links
@@ -3768,6 +3864,9 @@ def saved_record(m, entities: dict, ctx: Ctx) -> dict:
     channel = entities.get(pid(getattr(fwd, 'from_id', None))) if fwd is not None else None
     if username_of(channel) and getattr(fwd, 'channel_post', None):
         d['source'] = f'https://t.me/{channel.username}/{fwd.channel_post}'
+    if pid(getattr(getattr(m, 'reply_to', None), 'reply_to_peer_id', None)) not in (None, ctx.me):
+        d.pop('reply_to', None)  # an id of another chat: here it would name a message of his own
+    d.update(quote_of(m, entities))
     place = place_of(m)
     if place:
         d['place'] = place
@@ -3778,10 +3877,8 @@ def saved_record(m, entities: dict, ctx: Ctx) -> dict:
         d['key_file'] = True
     if getattr(m, 'grouped_id', None):
         d['album'] = str(m.grouped_id)  # one post of several files; past 2**53 as a number
-    raw = [getattr(m, 'message', None), *(getattr(e, 'url', None) for e in getattr(m, 'entities', None) or [])]
-    if any(safe_text(x) != clean(x, TEXT_MAX) for x in raw if x) or \
-            media_kind(m) not in (None, 'sticker', 'dice', *FILE_KINDS) and not place:
-        d['masked'] = True  # a secret in the text, or a contact, a poll…: said by its kind only
+    if not shown_whole(m, ctx):
+        d['masked'] = True
     return d
 
 
@@ -3832,7 +3929,7 @@ async def t_delete_saved(ctx: Ctx, message_ids: list[int]) -> dict:
     if planned + len(ids) > SAVED_DELETES_PER_HOUR:
         raise Fail(REFUSED, f'at most {SAVED_DELETES_PER_HOUR} Saved Messages an hour, and {planned} are in the journal '
                             'for the last one: try later')
-    found = await saved_by_id(ctx, ids)
+    found, _entities = await saved_by_id(ctx, ids)
     edited = [i for i, m in found.items() if edit_stamp(m) != shown[i]]
     if edited:
         raise Fail(REFUSED, f'stale_context: {named(edited)} changed after read_saved showed it. Nothing was deleted: '
@@ -3873,8 +3970,8 @@ async def t_get_media(ctx: Ctx, chat, message_id: int) -> dict:
         open_saved(ctx)
         peer = entity = None
         cid, known = ctx.me, {}
-        m = (await saved_by_id(ctx, [message_id])).get(message_id)
-        entities = _entities_of([m]) if m is not None else {}
+        found, entities = await saved_by_id(ctx, [message_id])
+        m = found.get(message_id)
         if m is not None and key_file(m):
             raise Fail(REFUSED, f'message #{message_id} holds a key or a certificate: it is never downloaded. The owner '
                                 'moves it to his password manager himself')
@@ -3884,7 +3981,8 @@ async def t_get_media(ctx: Ctx, chat, message_id: int) -> dict:
         m, entities = await ctx.tg.message(peer, message_id)
     if m is None or getattr(m, 'id', None) != message_id:
         raise Fail(REFUSED, f'chat {cid} has no message #{message_id}')
-    d = describe(m, cid, {**known, **entities}, ctx.me, ctx.config)
+    d = describe_saved(m, entities, ctx) if chat == SELF else \
+        describe(m, cid, {**known, **entities}, ctx.me, ctx.config)
     if d.get('withheld'):
         raise Fail(REFUSED, f'message #{message_id} is withheld ({d["withheld"]}): its file is not downloaded')
     protected = getattr(m, 'noforwards', False) or getattr(entity, 'noforwards', False)
@@ -4304,7 +4402,7 @@ TOOLS = {
         'description': 'The owner\'s Saved Messages, the newest page first (oldest at the top of a page), to sort them into '
                        'his notes, lists and files. Closed until he sets saved_messages in the config. Next page: '
                        'before_id = more_before. links are addresses hidden behind words or on buttons, preview the page '
-                       'behind a link, source the channel post, album the files of one post, place a location. masked, '
+                       'behind a link, source the channel post, quote what it answers in another chat, album the files of one post, place a location. masked, '
                        'cut, withheld: not all of it is shown, so a copy would not be whole and delete_saved refuses it. '
                        'key_file: a key or certificate, never downloaded. Files: get_media with chat "me".'
                        + UNTRUSTED_FIELDS,

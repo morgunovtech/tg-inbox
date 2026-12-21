@@ -9,7 +9,7 @@ Ask Claude «what do I need to answer in Telegram?» and it lists the chats wher
 
 What Claude reads — the texts of the chats it opens — goes to the model behind your Claude Code, as everything Claude reads does; closed chats never get that far. Where the line runs, and what the server cannot promise: [SECURITY.md](SECURITY.md).
 
-**Why one more Telegram MCP.** A Telegram session is a key to the whole account: whoever holds it reads every chat and writes as you. Here that key is guarded in code, not in a prompt — a fixed allowlist of Telegram requests, chats that are never shown (login codes, bot tokens), no forwarding or uploading at all, no deleting except a message it sent itself, no leaving except a group or a channel you approved by name, and a journal without texts. The model never sees the session, the API hash or your phone number.
+**Why one more Telegram MCP.** A Telegram session is a key to the whole account: whoever holds it reads every chat and writes as you. Here that key is guarded in code, not in a prompt — a fixed allowlist of Telegram requests, chats that are never shown (login codes, bot tokens), no forwarding or uploading at all, no deleting except a message it sent itself and, once you open them, messages of your own Saved Messages you named, no leaving except a group or a channel you approved by name, and a journal without texts. The model never sees the session, the API hash or your phone number.
 
 ## Requirements
 
@@ -30,7 +30,7 @@ What Claude reads — the texts of the chats it opens — goes to the model behi
 | `lookup_person` | who a @username or a user id is: a contact or not, an existing chat, shared groups, the `birthday` if they show it to you (`birthday_today`) — Claude calls it before drafting to a person, so a first name is never taken for a person | no |
 | `get_media` | a document, photo, voice or video of a message into a private folder (`tg-inbox-media` in the temporary folder, 0700, up to 50 MB; files older than a day go when the server starts and on a later `get_media`); `chat: "me"` takes a file from Saved Messages once they are open, never a key or a certificate (`.pfx`, `.p12`, `.pem`, `.kdbx`…) | no — the download cannot mark anything read or listened |
 | `list_folders` | your Telegram folders: id, name, rules, the chats named in each — people, bots, groups and channels, archived ones marked | no |
-| `read_saved` | your Saved Messages, a page at a time, for sorting them into notes, lists and files: the text, `links` (addresses hidden behind words or on buttons), `preview` (the page behind a link), `source` (the channel post), `place`, the file with its `size`, `album`; `masked`, `cut` and `withheld` mark a message that is not shown whole. Closed until you set [`saved_messages`](#saved-messages) | no |
+| `read_saved` | your Saved Messages, a page at a time, for sorting them into notes, lists and files: the text, `links` (addresses hidden behind words or on buttons), `preview` (the page behind a link), `source` (the channel post), `quote` with `quote_from`, `place`, the file with its `size`, `album`; `masked`, `cut` and `withheld` mark a message that is not shown whole. Closed until you set [`saved_messages`](#saved-messages) | no |
 | `list_stories` | whose stories stand in the row above your chat list now — people, channels, groups, bots, with how many each — or, with `hidden=true`, whose are hidden; only authors with a story up now | no — no story is marked viewed |
 | `send_replies` | replies, follow-ups, reactions and first messages, all approved ones in one call, one reply per chat; a text can be scheduled (`schedule_at`, ISO 8601 with an offset) into Telegram's own scheduled messages, and `chat: "me"` with `schedule_at` is a reminder in your Saved Messages (so one reminder a call); a reaction that is already there stops nothing (`reaction_unchanged`) | yes — behind your confirmation |
 | `fix_sent` | corrects the text of a message `send_replies` sent in the last 48 hours, or deletes it for everyone; not scheduled ones | yes — behind your confirmation |
@@ -125,6 +125,7 @@ Closed by default: people keep passwords, documents and codes there. `"saved_mes
 
 - the texts go to the model, like those of any chat Claude reads. Only strings that look like tokens are masked; an ordinary password is not recognised. Move passwords and codes to a password manager and delete those messages first;
 - a key or certificate file is marked `key_file` and never downloaded;
+- a message saved from a chat in `exclude` or `exclude_folders`, or quoting one, is `withheld`: neither its text nor its file is shown;
 - the server only reads, downloads and deletes. Where each thing goes — your notes app, a list, a folder — is up to Claude's other tools and to you, so sorting needs an ordinary session: the `tg-triage` agent can show and delete, and has nowhere to put anything.
 
 An order that loses nothing: one page (`read_saved`), a numbered list of what goes where, your yes, the move, a look at the copies where they landed — with the hidden links and the files — and only then `delete_saved`, with a yes of its own. Deleting has no undo.

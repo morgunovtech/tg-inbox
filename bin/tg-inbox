@@ -4563,8 +4563,10 @@ def _permission_checks(say) -> None:
         say('ok', f'permissions.ask in {path} names all {len(ASK_RULES)} tools that write')
     loose = sorted(allow & (whole | set(ASK_RULES)) - set(standing))
     if loose:
-        say('warn', 'permissions.allow names ' + ', '.join(loose) + ': an ask rule still wins, but remove it — '
-                    'one rule fewer to rely on')
+        wide = standing and set(loose) & whole  # the tool with no ask rule runs by this one: name it alone instead
+        say('warn', 'permissions.allow names ' + ', '.join(loose) + ': an ask rule still wins, but '
+                    + (f'{", ".join(standing)} has none — allow that tool by its own name, and remove this' if wide
+                       else 'remove it') + ' — one rule fewer to rely on')
     closed = sorted(deny & (whole | set(ASK_RULES)))
     if closed:
         say('ok', 'permissions.deny closes ' + ', '.join(closed))

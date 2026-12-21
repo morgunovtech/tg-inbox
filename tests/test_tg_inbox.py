@@ -4550,6 +4550,8 @@ class Doctor(Base):
         self.assertEqual(code, inbox.OK, out)
         self.assertIn('permissions.allow lets it run without asking you', out)
         self.assertNotIn('an ask rule still wins', out)  # there is none for it, and the allow rule is wanted
+        self.settings(permissions={'ask': ask, 'allow': ['mcp__tg-inbox']})
+        self.assertIn('mcp__tg-inbox__hide_stories has none — allow that tool by its own name', self.run_doctor()[1])
         self.assertEqual(inbox.STANDING_RULES, ('mcp__tg-inbox__hide_stories',))  # a second one is a decision, not a slip
 
     def test_a_rule_for_the_whole_server_covers_every_tool(self):

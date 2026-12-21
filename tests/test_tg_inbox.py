@@ -261,6 +261,7 @@ class FakeTelegram:
         self.own, self.own_calls, self.flow, self.flow_fails, self.leavable = {}, [], [], {}, None
         self.scans = []  # every look at a dialog list: (limit, archived, wait)
         self.own_slow, self.scan_fails = 0, None
+        self.birthday_list, self.birthday_calls, self.birthdays_fail = [], 0, None  # [(User, birthday)]
 
     @contextlib.contextmanager
     def writing(self):
@@ -419,7 +420,15 @@ class FakeTelegram:
         ids = {inbox.pid(c) for c in chats}
         return ids & self.archived_groups, ids & self.unchecked_groups
 
+    async def birthdays(self):
+        self.birthday_calls += 1
+        if self.birthdays_fail:
+            raise self.birthdays_fail
+        return [(u.id, b) for u, b in self.birthday_list], {u.id: u for u, _ in self.birthday_list}
+
     async def full_user(self, peer):
+        if self.birthdays_fail:
+            raise self.birthdays_fail
         return self.full_users.get(peer, SimpleNamespace(noforwards_my_enabled=None, noforwards_peer_enabled=None))
 
     async def message(self, peer, msg_id):
@@ -678,7 +687,8 @@ class Guard(unittest.TestCase):
                      'users.GetUsersRequest', 'users.GetFullUserRequest', 'contacts.ResolveUsernameRequest',
                      'updates.GetStateRequest', 'updates.GetDifferenceRequest', 'messages.GetUnreadMentionsRequest',
                      'messages.GetCommonChatsRequest', 'messages.GetMessagesRequest', 'channels.GetMessagesRequest',
-                     'messages.GetScheduledHistoryRequest', 'account.GetNotifySettingsRequest'):
+                     'messages.GetScheduledHistoryRequest', 'account.GetNotifySettingsRequest',
+                     'contacts.GetBirthdaysRequest'):
             module, cls = name.split('.')
             self.assertEqual(self.run_call(fake_request(module, cls)), 'ok', name)
 
@@ -2140,6 +2150,100 @@ class LookupPerson(Base):
     def test_an_id_telegram_will_not_resolve_says_what_works(self):
         self.assertIn('use their @username', self.error('lookup_person', chat=4242))
         self.assertIn('unknown chat', self.error('lookup_person', chat='@nobody_here'))
+
+
+def born(day, year=None):
+    """A birthday on this date, as Telegram hands it over."""
+    return SimpleNamespace(day=day.day, month=day.month, year=year)
+
+
+class Birthdays(Base):
+    """Whose birthday is today: one request for all contacts in waiting_for_reply, the person's own in lookup_person."""
+
+    TODAY = dt.date(2027, 5, 14)
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(inbox, 'local_day', lambda when, tz=None: self.TODAY)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.quiet = User(41, 'Вера', username='vera_test', contact=True)  # nobody who waits for an answer
+
+    def test_the_triage_names_todays_birthdays_in_one_request(self):
+        day = dt.timedelta(days=1)
+        self.tg.birthday_list = [(ANNA, born(self.TODAY, 1990)), (self.quiet, born(self.TODAY)),
+                                 (User(42, 'Вчера', contact=True), born(self.TODAY - day)),
+                                 (User(43, 'Завтра', contact=True), born(self.TODAY + day))]
+        p = self.payload('waiting_for_reply')
+        self.assertEqual([b['chat'] for b in p['birthdays_today']], [11, 41])
+        self.assertEqual(p['birthdays_today'][1], {'chat': 41, 'name': 'Вера', 'username': '@vera_test'})
+        self.assertEqual(self.tg.birthday_calls, 1)
+        self.assertNotIn('birthdays_unchecked', p)
+        self.assertIn(41, self.journal()[-1]['chats'])  # shown, so journaled: the id alone
+        self.assertNotIn('Вера', inbox.audit_path().read_text('utf8'))
+
+    def test_no_birthday_no_field(self):
+        self.assertNotIn('birthdays_today', self.payload('waiting_for_reply'))
+
+    def test_a_birthday_in_the_archive_is_named_only_when_the_archive_is_asked_for(self):
+        self.tg.birthday_list = [(ANNA, born(self.TODAY)), (self.quiet, born(self.TODAY))]
+        self.tg.archived_groups = {41}
+        self.assertEqual([b['chat'] for b in self.payload('waiting_for_reply')['birthdays_today']], [11])
+        self.assertNotIn(41, self.journal()[-1]['chats'])
+        p = self.payload('waiting_for_reply', archived=True)
+        self.assertEqual([b['chat'] for b in p['birthdays_today']], [41])
+
+    def test_a_place_that_cannot_be_checked_is_said_not_shown(self):
+        self.tg.birthday_list = [(ANNA, born(self.TODAY)), (self.quiet, born(self.TODAY))]
+        self.tg.unchecked_groups = {41}
+        p = self.payload('waiting_for_reply')
+        self.assertEqual([b['chat'] for b in p['birthdays_today']], [11])
+        self.assertTrue(p['birthdays_unchecked'])
+        with mock.patch.object(self.tg, 'archived', side_effect=FloodWaitError('wait')):
+            p = self.payload('waiting_for_reply')
+        self.assertTrue(p['birthdays_unchecked'])
+        self.assertNotIn('birthdays_today', p)
+
+    def test_a_closed_chat_has_no_birthday(self):
+        self.tg.birthday_list = [(ANNA, born(self.TODAY)), (self.quiet, born(self.TODAY))]
+        write_config({'account_id': ME, 'exclude': [41], 'exclude_folders': ['Работа']})  # «Работа» names Анна
+        self.assertNotIn('birthdays_today', self.payload('waiting_for_reply'))
+        self.tg.filters.append(DialogFilter('Клиенты', contacts=True, id=4))  # and a folder that takes contacts by a rule
+        write_config({'account_id': ME, 'exclude_folders': ['Клиенты']})
+        self.assertNotIn('birthdays_today', self.payload('waiting_for_reply'))
+
+    def test_a_wait_or_a_refusal_leaves_the_triage_and_says_so(self):
+        for error in (FloodWaitError('wait'), RPCError('NO')):
+            self.tg.birthdays_fail = error
+            p = self.payload('waiting_for_reply')
+            self.assertTrue(p['birthdays_unchecked'])
+            self.assertNotIn('birthdays_today', p)
+            self.assertTrue(p['chats'])
+            who = self.payload('lookup_person', chat='@cmo_person')
+            self.assertEqual((who['user'], who['birthday_unchecked']), (20, True))
+            self.assertNotIn('birthday', who)
+
+    def test_lookup_person_shows_the_birthday_a_person_shows(self):
+        self.assertFalse({'birthday', 'birthday_today', 'birthday_unchecked'} & set(self.payload('lookup_person', chat='anna')))
+        peer = asyncio.run(self.tg.resolve('anna'))
+        self.tg.full_users[peer] = SimpleNamespace(birthday=born(self.TODAY, 1990))
+        p = self.payload('lookup_person', chat='anna')
+        self.assertEqual((p['birthday'], p['birthday_today']), ('14 May 1990', True))
+        self.tg.full_users[peer] = SimpleNamespace(birthday=born(self.TODAY + dt.timedelta(days=1)))
+        p = self.payload('lookup_person', chat='anna')
+        self.assertEqual(p['birthday'], '15 May')
+        self.assertNotIn('birthday_today', p)
+
+    def test_the_29th_of_february_is_kept_on_the_1st_of_march_in_a_common_year(self):
+        leap = SimpleNamespace(day=29, month=2, year=None)
+        for day, today in ((dt.date(2028, 2, 29), True), (dt.date(2028, 3, 1), False), (dt.date(2027, 3, 1), True),
+                           (dt.date(2027, 2, 28), False)):
+            self.assertIs(inbox.birthday_is(leap, day), today, day)
+
+    def test_the_agents_are_told(self):
+        self.assertIn('birthdays_today', inbox.INSTRUCTIONS)
+        self.assertIn('birthdays_unchecked', inbox.TOOLS['waiting_for_reply']['description'])
+        self.assertIn('birthday_unchecked', inbox.TOOLS['lookup_person']['description'])
 
 
 class GetMedia(Base):
@@ -4519,6 +4623,22 @@ class RealTelethon(unittest.TestCase):
         with self.assertRaises(inbox.Fail):
             inbox.check_request(functions.folders.EditPeerFoldersRequest(
                 [types.InputFolderPeer(types.InputPeerUser(11, 1), folder_id=2)]), writes=True)
+
+    def test_the_birthdays_are_one_read_request(self):
+        from telethon import types
+        user = types.User(id=11, first_name='Анна', contact=True)
+        got = types.contacts.ContactBirthdays(
+            contacts=[types.ContactBirthday(contact_id=11, birthday=types.Birthday(day=14, month=5))], users=[user])
+
+        class Client:
+            async def __call__(self, request):
+                inbox.check_request(request, writes=False)
+                bytes(request)
+                return got
+        found, people = asyncio.run(inbox.Telegram(Client()).birthdays())
+        self.assertEqual([(i, inbox.birthday_text(b)) for i, b in found], [(11, '14 May')])
+        self.assertEqual(people, {11: user})
+        self.assertIn('birthday', types.UserFull.__init__.__code__.co_varnames)  # what lookup_person reads
 
     def test_real_requests_are_sorted(self):
         send = functions.messages.SendMessageRequest.__new__(functions.messages.SendMessageRequest)

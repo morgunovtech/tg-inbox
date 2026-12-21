@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.8.0 — 2026-12-21
+
+Birthdays. Telegram shows that a contact has a birthday today; the triage now sees it too, so a draft to that person can open with a greeting. Nothing to do on update; copy `agents/tg-triage.md` again if you use it.
+
+- `waiting_for_reply` answers with `birthdays_today`: the contacts whose birthday is today by your day (`timezone`), whether they wait for you or not. It is one request for all contacts, and one more on a day when somebody has a birthday, to see whose chat is in the archive. Only birthdays people show you are in it. Closed chats and folders stay out; someone whose chat is in the archive is named only with `archived=true`, like everything else there.
+- `lookup_person` shows the `birthday` of a person who lets you see it — day, month, and the year if they gave it — and `birthday_today`.
+- When Telegram asks to wait or refuses, the rest of the answer comes as usual and says `birthdays_unchecked` or `birthday_unchecked`.
+- 29 February is kept on 1 March in a year without one.
+- The read-only allowlist gained one request, `contacts.GetBirthdaysRequest`. It changes nothing in Telegram.
+- The agent: a greeting opens the draft to someone who has a birthday, unless the chat already holds one; a contact who does not wait for you gets a proposed greeting, as a numbered line.
+
 ## 1.7.0 — 2026-12-21
 
 Less to read twice. A real morning of triage showed that half of what Claude read was chats it had been shown minutes before: of 125,000 characters read again, 25,000 were new. Nothing to do on update; copy `agents/tg-triage.md` again if you use it.

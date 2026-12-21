@@ -780,15 +780,14 @@ def kind_of(entity) -> str:
     return 'gone'  # UserEmpty, ChatForbidden, ChannelForbidden…
 
 
-def display_name(entity) -> str:
-    if entity is None:
-        return ''
-    title = getattr(entity, 'title', None)
-    if title:
-        return safe_name(title)
+def raw_name(entity) -> str:
+    """The name as Telegram has it: display_name() cleans, cuts and masks it."""
     parts = [getattr(entity, 'first_name', None), getattr(entity, 'last_name', None)]
-    name = ' '.join(p for p in parts if p) or (getattr(entity, 'username', None) or '')
-    return safe_name(name) or f'id {pid(entity)}'
+    return getattr(entity, 'title', None) or ' '.join(p for p in parts if p) or getattr(entity, 'username', None) or ''
+
+
+def display_name(entity) -> str:
+    return '' if entity is None else safe_name(raw_name(entity)) or f'id {pid(entity)}'
 
 
 def username_of(entity) -> str | None:
@@ -3833,18 +3832,23 @@ def place_of(m) -> dict | None:
             **{k: safe_name(getattr(media, k)) for k in ('title', 'address') if getattr(media, k, None)}}
 
 
+def quoted_source(reply, entities: dict):
+    """(whose words a quote is, or None; the header that may name them instead)."""
+    fwd = getattr(reply, 'reply_from', None)
+    return entities.get(pid(getattr(fwd, 'from_id', None)) or pid(getattr(reply, 'reply_to_peer_id', None))), fwd
+
+
 def quote_of(m, entities: dict) -> dict:
     """What a saved message quotes, and whose words they are."""
     reply = getattr(m, 'reply_to', None)
     if not getattr(reply, 'quote_text', None):
         return {}
-    fwd = getattr(reply, 'reply_from', None)
-    source = entities.get(pid(getattr(fwd, 'from_id', None)) or pid(getattr(reply, 'reply_to_peer_id', None)))
+    source, fwd = quoted_source(reply, entities)
     name = display_name(source) if source is not None else safe_name(getattr(fwd, 'from_name', None))
     return {'quote': safe_text(reply.quote_text), **({'quote_from': name} if name else {})}
 
 
-def shown_whole(m, ctx: Ctx, quoted: dict) -> bool:
+def shown_whole(m, entities: dict, ctx: Ctx, quoted: dict) -> bool:
     """Whether saved_record says everything a saved message holds, so that a copy of it is a copy: no
     secret masked and no name cut in what it shows, and nothing it does not show at all."""
     def same(x, name: bool) -> bool:
@@ -3856,6 +3860,11 @@ def shown_whole(m, ctx: Ctx, quoted: dict) -> bool:
              *(getattr(e, 'url', None) for e in getattr(m, 'entities', None) or []),
              *(getattr(b.type, k, None) for b in buttons for k in ('url', 'copy_text'))]
     names = [file_name(m), *(b.text for b in buttons)]
+    fwd = getattr(m, 'fwd_from', None)
+    said_by = [(entities.get(pid(getattr(fwd, 'from_id', None))), fwd)]  # as forwarded_from and quote_from name them
+    if getattr(reply, 'quote_text', None):
+        said_by.append(quoted_source(reply, entities))
+    names += [raw_name(e) if e is not None else getattr(f, 'from_name', None) for e, f in said_by]
     place = place_of(m)
     if place:
         names += [getattr(media, k, None) for k in ('title', 'address')]
@@ -3865,8 +3874,8 @@ def shown_whole(m, ctx: Ctx, quoted: dict) -> bool:
     if any(safe_name(x) != clean(x, NAME_MAX, one_line=True)
            for x in (getattr(page, 'title', None), getattr(page, 'description', None)) if x):
         return False
-    if media_kind(m) not in (None, 'sticker', 'dice', *FILE_KINDS) and not place:
-        return False  # a contact, a poll, a to-do list…: said by its kind only
+    if media_kind(m) not in (None, *FILE_KINDS) and not place:
+        return False  # a contact, a poll, a sticker, a dice…: said by its kind only
     if getattr(m, 'rich_message', None) is not None or getattr(m, 'action', None) is not None:
         return False
     elsewhere = pid(getattr(reply, 'reply_to_peer_id', None)) not in (None, ctx.me) or \
@@ -3910,7 +3919,7 @@ def saved_record(m, entities: dict, ctx: Ctx, quoted: dict) -> dict:
         d['key_file'] = True
     if getattr(m, 'grouped_id', None):
         d['album'] = str(m.grouped_id)  # one post of several files; past 2**53 as a number
-    if not shown_whole(m, ctx, quoted):
+    if not shown_whole(m, entities, ctx, quoted):
         d['masked'] = True
     return d
 
@@ -4451,7 +4460,8 @@ TOOLS = {
                        'undo. Only after what is worth keeping was written elsewhere and read back there, and after a yes '
                        'of its own to deleting exactly these. Takes only ids read_saved showed whole in the last '
                        f'{READ_HOURS} hours; one edited since stops the call (stale_context). failed: still there; '
-                       'already_gone: was not there; «outcome unknown»: look with read_saved, do not repeat.',
+                       'already_gone: was not there; unconfirmed: Telegram took the deletion, and the look after it failed — '
+                       'look with read_saved; «outcome unknown»: look with read_saved, do not repeat.',
         'schema': {'message_ids': {'type': 'array', 'minItems': 1, 'maxItems': SAVED_DELETES_MAX,
                                    'items': {'type': 'integer', 'minimum': 1, 'maximum': MSG_ID_MAX}}},
         'args': {'message_ids': lambda v, n: _ids(v, n, SAVED_DELETES_MAX)},

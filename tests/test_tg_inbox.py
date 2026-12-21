@@ -2823,6 +2823,20 @@ class Saved(Base):
         m = self.payload('read_saved', limit=3)['messages'][0]
         self.assertEqual((m['id'], 'quote' in m, m['masked']), (783, False, True))
 
+    def test_a_name_that_was_masked_or_cut_makes_the_copy_not_whole(self):
+        def quoting(id, name):
+            m = note(id, 'да')
+            m.reply_to = answer(reply_from=Fwd(from_name=name), quote_text='адрес')
+            return m
+        self.tg.saved_names = {-1000000000778: Channel(778, 'Я' * 300)}
+        self.tg.saved_list = [note(790, 'a', fwd=Fwd(from_name=BOT_TOKEN)), note(791, 'b', fwd=Fwd(PeerChannel(778))),
+                              quoting(792, BOT_TOKEN), note(793, 'c', fwd=Fwd(from_name='Кто-то')), quoting(794, 'Кто-то'),
+                              note(795, media=sticker())]
+        with mock.patch.object(inbox, '_redact', lambda t: t.replace(BOT_TOKEN, '***')):
+            p = self.payload('read_saved')
+        self.assertNotIn(BOT_TOKEN, json.dumps(p))
+        self.assertEqual([m['id'] for m in p['messages'] if m.get('masked')], [790, 791, 792, 795])
+
     def test_an_empty_message_does_not_end_the_pages(self):
         self.tg.saved_empty = {702}
         p = self.payload('read_saved', limit=2)
@@ -5723,7 +5737,7 @@ class RealTelethon(unittest.TestCase):
         m = types.Message(id=9, peer_id=types.PeerUser(ME), date=NOW, message='🔥 тут', entities=[
             types.MessageEntityBold(0, 2), types.MessageEntityTextUrl(3, 3, 'https://example.com/x')],
             media=types.MessageMediaGeo(types.GeoPoint(long=69.2, lat=41.3, access_hash=1)))
-        ctx = inbox.Ctx(None, ME, inbox.load_config())
+        ctx = inbox.Ctx(None, ME, {'exclude_ids': set(), 'exclude_names': set(), 'exclude_rules': set()})
         d = inbox.saved_record(m, {}, ctx, {})
         self.assertEqual((d['links'], d['place']), ([{'text': 'тут', 'url': 'https://example.com/x'}], {'lat': 41.3, 'long': 69.2}))
         self.assertNotIn('masked', d)

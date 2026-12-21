@@ -40,6 +40,9 @@ except ImportError:
 
 ME = 1000
 NOW = dt.datetime.now(dt.UTC).replace(microsecond=0)
+# «today» is the machine's day: here it is past noon at every hour, so that «an hour ago» never falls on yesterday
+os.environ['TZ'] = f'TST{NOW.hour - 12:+d}'
+time.tzset()
 BOT_TOKEN = '123456789:AAHfakefakefakefakefakefakefakefake12'
 
 

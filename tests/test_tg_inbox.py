@@ -2689,6 +2689,9 @@ class Saved(Base):
         self.assertEqual(a['links'], [{'text': 'читать', 'url': 'https://example.com/hidden'},
                                       {'text': 'Купить', 'button': True, 'url': 'https://example.com/buy'},
                                       {'text': 'Код', 'button': True, 'copy': 'SALE'}])
+        self.assertTrue(a['masked'])  # «Просто» only asks its bot: it is not shown
+        words.reply_markup.rows[0].buttons.pop()
+        self.assertNotIn('masked', self.payload('read_saved')['messages'][0])
         self.assertNotIn('from', a)
         self.assertNotIn('sender', a)
         self.assertEqual(b['preview'], {'url': 'https://example.com/p', 'title': 'Заголовок', 'description': 'О чём'})
@@ -5752,7 +5755,9 @@ class RealTelethon(unittest.TestCase):
         m.reply_to = types.MessageReplyHeader(reply_to_msg_id=5, reply_to_peer_id=types.PeerUser(11), quote=True,
                                               quote_text='адрес')
         d = inbox.saved_record(m, {}, ctx, {})
-        self.assertEqual((d['quote'], 'reply_to' in d, 'masked' in d), ('адрес', False, False))
+        self.assertEqual((d['quote'], 'reply_to' in d, d['masked']), ('адрес', False, True))  # «Ещё» is not shown
+        m.reply_markup.rows[0].buttons.pop()
+        self.assertNotIn('masked', inbox.saved_record(m, {}, ctx, {}))
         m.fwd_from = types.MessageFwdHeader(date=NOW, from_id=types.PeerUser(11), saved_from_peer=types.PeerChannel(500))
         self.assertEqual(inbox.sources_of(m), {11, -1000000000500})
         ctx.config['exclude_ids'].add(-1000000000500)

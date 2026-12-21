@@ -3801,11 +3801,14 @@ def describe_saved(m, entities: dict, ctx: Ctx, quoted: dict | None = None) -> d
     return {'id': d['id'], 'date': d['date'], 'text': '', 'withheld': why} if why else d
 
 
+def all_buttons(m) -> list:
+    return [b for row in getattr(getattr(m, 'reply_markup', None), 'rows', None) or []
+            for b in getattr(row, 'buttons', None) or []]
+
+
 def buttons_of(m) -> list:
     """The buttons that hold something outside Telegram too: an address, or a text to copy."""
-    return [b for row in getattr(getattr(m, 'reply_markup', None), 'rows', None) or []
-            for b in getattr(row, 'buttons', None) or []
-            if getattr(b.type, 'url', None) or getattr(b.type, 'copy_text', None)]
+    return [b for b in all_buttons(m) if getattr(b.type, 'url', None) or getattr(b.type, 'copy_text', None)]
 
 
 def links_of(m) -> list[dict]:
@@ -3876,6 +3879,8 @@ def shown_whole(m, entities: dict, ctx: Ctx, quoted: dict) -> bool:
         return False
     if media_kind(m) not in (None, *FILE_KINDS) and not place:
         return False  # a contact, a poll, a sticker, a dice…: said by its kind only
+    if len(all_buttons(m)) != len(buttons):
+        return False  # a button that only asks its bot is not shown
     if getattr(m, 'rich_message', None) is not None or getattr(m, 'action', None) is not None:
         return False
     elsewhere = pid(getattr(reply, 'reply_to_peer_id', None)) not in (None, ctx.me) or \

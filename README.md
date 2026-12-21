@@ -157,8 +157,8 @@ No test touches the network.
 | Telegram session «tg-inbox» | Telegram → Settings → Devices; the file `telegram.session` in `session_dir` | `bin/tg-inbox logout` |
 | The API app | my.telegram.org/apps | delete the app there |
 | The MCP registration | `~/.claude.json` | `claude mcp remove --scope user tg-inbox` |
-| The ten `permissions.ask` rules | `~/.claude/settings.json` | remove the ten entries from the `permissions.ask` list, keeping the JSON valid (no trailing comma) |
-| The `permissions.allow` rule for `hide_stories`, if you added it | `~/.claude/settings.json` | remove `mcp__tg-inbox__hide_stories` from the `permissions.allow` list |
+| The ten `permissions.ask` rules | `~/.claude/settings.json`, or `$CLAUDE_CONFIG_DIR/settings.json` when that is set | remove the ten entries from the `permissions.ask` list, keeping the JSON valid (no trailing comma) |
+| The `permissions.allow` rule for `hide_stories`, if you added it | the same file | remove `mcp__tg-inbox__hide_stories` from the `permissions.allow` list |
 | The agent `tg-triage`, if you copied it | `~/.claude/agents/tg-triage.md` | delete the file |
 | The API credentials | the file named by `credentials_file` in the config | read the path before deleting the config; delete the file unless another tool uses it |
 | Config | `$XDG_CONFIG_HOME/tg-inbox/` (default `~/.config/tg-inbox/`) | delete the folder |

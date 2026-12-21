@@ -2098,7 +2098,10 @@ async def t_hide_stories(ctx: Ctx, hide: bool, chats: list | None = None) -> dic
         targets, now = await named_authors(ctx, chats)
     elif hide:
         targets, about = await story_authors(ctx, hidden=False)
-        targets.sort(key=lambda t: t[0] is None)  # those with no address fail every time: never ahead of the others
+        lost = sum(1 for t in targets if t[0] is None)  # no way to address them: no request, no place in the call's
+        if lost:                                        # size or the hour's limit, only the count
+            targets = [t for t in targets if t[0] is not None]
+            about['stories_unchecked'] = about.get('stories_unchecked', 0) + lost
         targets, left = targets[:FLOW_MAX], targets[FLOW_MAX:]
         now = dict.fromkeys((t[1] for t in targets), False)
     else:
@@ -2106,8 +2109,6 @@ async def t_hide_stories(ctx: Ctx, hide: bool, chats: list | None = None) -> dic
     ctx.chats = [t[1] for t in targets]
 
     async def act(t):
-        if t[0] is None:
-            raise Fail(ERROR, 'Telegram gave no way to address this author: nothing was changed')
         with ctx.tg.writing():
             taken = await ctx.tg.hide_stories(t[0], hide)
         if not taken:
@@ -4210,8 +4211,8 @@ TOOLS = {
                        'bots, each with how many — or, with hidden=true, whose are hidden. Only authors with a story '
                        'up now are in either list; his own stories are in neither. authors is the whole count, '
                        'next_offset continues the page. closed_skipped: authors closed to tg-inbox, left out; '
-                       'stories_unchecked: authors Telegram did not name, or not fully enough to tell; scan_limit_reached: the list goes on past '
-                       'what was read. Marks no story as viewed, changes nothing.' + UNTRUSTED_FIELDS,
+                       'stories_unchecked: authors Telegram did not name, or not fully enough to tell or to '
+                       'change; scan_limit_reached: the list goes on past what was read. Marks no story as viewed, changes nothing.' + UNTRUSTED_FIELDS,
         'schema': {'hidden': {'type': 'boolean', 'default': False, 'description': 'true: the hidden authors instead'},
                    'limit': {'type': 'integer', 'minimum': 1, 'maximum': LIST_MAX, 'default': 100},
                    'offset': {'type': 'integer', 'minimum': 0, 'default': 0}},

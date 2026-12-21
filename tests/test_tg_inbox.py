@@ -4127,14 +4127,15 @@ class Stories(Flow):
         self.assertIn('list_stories', p['note'])
         self.assertNotIn('overview_chats', p['note'])
 
-    def test_an_author_with_no_address_fails_alone(self):
+    def test_an_author_with_no_address_is_counted_and_takes_no_place(self):
         async def stories(hidden):
             return [(None, 11, ANNA, 1), (12, 12, STRANGER, 1)], False
-        with mock.patch.object(self.tg, 'stories', stories):
+        with (mock.patch.object(self.tg, 'stories', stories),
+              mock.patch.multiple(inbox, FLOW_MAX=1, HIDES_PER_HOUR=1)):  # neither in the call nor in the hour
             p = self.payload('hide_stories', hide=True)
-            self.assertEqual([(c['chat'], c['result']) for c in p['chats']], [(12, 'hidden'), (11, 'failed')])
-            with mock.patch.object(inbox, 'FLOW_MAX', 1):  # it never takes the place of one that can be hidden
-                self.assertEqual(self.payload('hide_stories', hide=True)['hidden'], 1)
+        self.assertEqual([(c['chat'], c['result']) for c in p['chats']], [(12, 'hidden')])
+        self.assertEqual(p['stories_unchecked'], 1)
+        self.assertNotIn('left_for_next_call', p)
 
     def test_the_hour_has_a_limit(self):
         with mock.patch.object(inbox, 'HIDES_PER_HOUR', 2):

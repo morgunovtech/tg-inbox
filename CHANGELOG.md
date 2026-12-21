@@ -7,7 +7,7 @@ Stories off the top of the chat list. Claude can hide the stories of the authors
 - New tool `list_stories`: whose stories stand above the chat list now, or, with `hidden=true`, whose are hidden. No story is marked viewed.
 - New tool `hide_stories`: up to 100 authors a call, 300 an hour, one by one, with a result for each (`hidden` / `unhidden`, `unchanged`, `failed`, `unknown`, `not_done`). Without `chats` it takes everyone shown now. No chat is archived, muted or left, and the author is not told.
 - It hides who is there when it runs. An author who posts for the first time later is shown until the next call: Telegram's documentation does not say whether its own switch for everyone covers them, so that switch is not on the allowlist.
-- Closed chats are left as they are and counted in `closed_skipped`; `stories_unchecked` counts authors Telegram did not name, or named too briefly to tell whether they are closed.
+- Closed chats are left as they are and counted in `closed_skipped`; `stories_unchecked` counts authors Telegram did not name, or named too briefly to tell whether they are closed or to change anything for them.
 - For a scheduled session with nobody at the keyboard the `permissions.ask` rule of this one tool may be left out, and the tool allowed for that session: `doctor` warns about it and does not fail (README, «Hiding stories by itself»).
 - The allowlist gained two requests: `stories.GetAllStoriesRequest`, a reading one, and `stories.TogglePeerStoriesHiddenRequest`, which passes only inside a tool that writes.
 

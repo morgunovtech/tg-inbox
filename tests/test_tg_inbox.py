@@ -4100,7 +4100,9 @@ class Stories(Flow):
             self.assertEqual(([c['chat'] for c in p['chats']], p['stories_unchecked']), ([12], 1))
             self.tg.hidden_ids.clear()
             write_config({'account_id': ME})  # nobody is closed by being a contact: the short record is enough
-            self.assertEqual([c['chat'] for c in self.payload('list_stories')['chats']], [11, 12])
+            chats = self.payload('list_stories')['chats']
+            self.assertEqual([c['chat'] for c in chats], [11, 12])
+            self.assertEqual(['contact' in c for c in chats], [False, True])  # not said is not «no»
 
     def test_over_one_calls_size_the_rest_is_named(self):
         with mock.patch.object(inbox, 'FLOW_MAX', 2):
@@ -4130,7 +4132,9 @@ class Stories(Flow):
             return [(None, 11, ANNA, 1), (12, 12, STRANGER, 1)], False
         with mock.patch.object(self.tg, 'stories', stories):
             p = self.payload('hide_stories', hide=True)
-        self.assertEqual([c['result'] for c in p['chats']], ['failed', 'hidden'])
+            self.assertEqual([(c['chat'], c['result']) for c in p['chats']], [(12, 'hidden'), (11, 'failed')])
+            with mock.patch.object(inbox, 'FLOW_MAX', 1):  # it never takes the place of one that can be hidden
+                self.assertEqual(self.payload('hide_stories', hide=True)['hidden'], 1)
 
     def test_the_hour_has_a_limit(self):
         with mock.patch.object(inbox, 'HIDES_PER_HOUR', 2):
@@ -5020,6 +5024,9 @@ class RealTelethon(unittest.TestCase):
             asyncio.run(account.hide_stories(types.InputPeerUser(11, 1), True))  # not while reading
         with account.writing():
             asyncio.run(account.hide_stories(types.InputPeerUser(11, 1), True))
+            for answer in (True, False):  # Telegram's own yes or no comes through
+                with mock.patch.object(type(account.client), '__call__', mock.AsyncMock(return_value=answer)):
+                    self.assertIs(asyncio.run(account.hide_stories(types.InputPeerUser(11, 1), True)), answer)
         self.assertEqual((type(sent[0]).__name__, sent[0].hidden), ('TogglePeerStoriesHiddenRequest', True))
 
         def author(uid, **kw):

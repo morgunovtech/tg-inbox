@@ -123,7 +123,7 @@ Telegram has no documented setting that hides the stories of everyone who will e
 - let that session run it. No `ask` rule is not a permission: in the default mode Claude Code asks before any MCP tool that is not allowed, and a headless run (`claude -p`) refuses it. For a run you start yourself, `--allowedTools mcp__tg-inbox__hide_stories` allows it there and nowhere else; `mcp__tg-inbox__hide_stories` in `permissions.allow` allows it in every session;
 - write your standing yes into the instructions of that session: hiding everyone's stories, with the date, and nothing else.
 
-With the `ask` rule gone, other sessions may run the call with no question too — by the `allow` rule, or by a permission mode that decides for itself —, the undo included. What it can do there is hide stories or show them again: only you see the difference, and it can be taken back. `list_stories` with `hidden=true` names the hidden authors who have a story up now; the ids of the others are in the journal, in the `hide_stories` lines.
+With the `ask` rule gone, other sessions may run the call with no question too — by the `allow` rule, or by a permission mode that decides for itself —, the undo included. What it can do there is hide stories or show them again: only you see the difference, and it can be taken back. `list_stories` with `hidden=true` names the hidden authors who have a story up now; the ids of the others are in the journal, in the `hide_stories` lines — of those tg-inbox hid; whom you hid in Telegram yourself it does not know.
 
 ### Read-only
 
@@ -158,6 +158,7 @@ No test touches the network.
 | The API app | my.telegram.org/apps | delete the app there |
 | The MCP registration | `~/.claude.json` | `claude mcp remove --scope user tg-inbox` |
 | The ten `permissions.ask` rules | `~/.claude/settings.json` | remove the ten entries from the `permissions.ask` list, keeping the JSON valid (no trailing comma) |
+| The `permissions.allow` rule for `hide_stories`, if you added it | `~/.claude/settings.json` | remove `mcp__tg-inbox__hide_stories` from the `permissions.allow` list |
 | The agent `tg-triage`, if you copied it | `~/.claude/agents/tg-triage.md` | delete the file |
 | The API credentials | the file named by `credentials_file` in the config | read the path before deleting the config; delete the file unless another tool uses it |
 | Config | `$XDG_CONFIG_HOME/tg-inbox/` (default `~/.config/tg-inbox/`) | delete the folder |

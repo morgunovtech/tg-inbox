@@ -2061,7 +2061,7 @@ async def t_list_stories(ctx: Ctx, hidden: bool = False, limit: int = 100, offse
         rec = {'chat': cid, 'name': display_name(e), 'kind': detailed_kind(e)}
         if username_of(e):
             rec['username'] = '@' + e.username
-        if rec['kind'] == 'person':
+        if rec['kind'] == 'person' and not getattr(e, 'min', None):  # a record cut short does not say
             rec['contact'] = bool(getattr(e, 'contact', False))
         chats.append({**rec, 'stories': count})
     end = offset + len(page)
@@ -2098,6 +2098,7 @@ async def t_hide_stories(ctx: Ctx, hide: bool, chats: list | None = None) -> dic
         targets, now = await named_authors(ctx, chats)
     elif hide:
         targets, about = await story_authors(ctx, hidden=False)
+        targets.sort(key=lambda t: t[0] is None)  # those with no address fail every time: never ahead of the others
         targets, left = targets[:FLOW_MAX], targets[FLOW_MAX:]
         now = dict.fromkeys((t[1] for t in targets), False)
     else:

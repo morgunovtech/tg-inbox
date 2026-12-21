@@ -6,8 +6,8 @@ Contacts can be renamed. «Alex» among five others becomes «Alex Marsh, Compan
 
 - New tool `rename_contacts`: up to 30 contacts a call, 100 an hour. Each line names the person by id with the name they have now (`current_name`), the new first name and the new last name. When Telegram shows another name for one of them, nothing is changed.
 - It changes contacts and adds none: a person who is not your contact, a bot, a group and a closed chat are refused.
-- The contact's phone number and note are read first and sent back as they were. `phone_changed` says when Telegram's reply shows another number (never the number itself), `unconfirmed` when the reply does not show the new name.
-- The answer holds the name before (`was`): the same call with it undoes the change.
+- The contact's phone number and your private note on it are sent back with the new name. `phone_changed` says when Telegram's reply shows another number, `note_changed` when the note read after the change is another one, `note_unchecked` when it could not be read again, `unconfirmed` when the reply does not show the new name. The number and the note themselves are never in the answer.
+- The answer holds the name before (`was`): the same call with it undoes the change. `was_inexact` marks an old name that cannot be given back exactly: hidden characters, or no first name.
 - The allowlist gained one request, `contacts.AddContactRequest`, which passes only inside this tool, only for the contact it has just checked, and never with the permission to see your phone number.
 - A phone that syncs its address book with Telegram may put its own name back: the server cannot see or stop that.
 

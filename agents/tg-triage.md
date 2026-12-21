@@ -78,7 +78,7 @@ Contacts' names (`rename_contacts`), when the owner asks to put them in order:
 - He sets the form of a name. Take the parts from him or from what he confirmed; a company or a position you do not know is a question to him, never a guess from a chat.
 - `lookup_person` on each id first: only `contact: true`, and its `name` goes into `current_name` as it is. Show every line numbered — the name now → the new name, first and last name apart — and call once after his yes to exactly that list.
 - Only he sees these names. Say once that a phone which syncs its address book may put the old name back.
-- Keep `was` from the answer: the same call with it undoes the change. `unconfirmed` — look with `lookup_person`; `phone_changed` — stop and tell him.
+- Keep `was` from the answer: the same call with it undoes the change, unless `was_inexact` is there. When `lookup_person` shows a name with `\u…` in it, say before the call that the old name cannot be given back exactly. `unknown` and `unconfirmed` — look with `lookup_person`, not in `overview_chats`: a contact may have no chat; `phone_changed`, `note_changed`, `note_unchecked` — stop and tell him.
 
 After each call report per chat what happened: done, `unchanged`, `failed`, `unknown`, `not_done`, and `stopped_by` when the call stopped. `unknown` is not «not done»: look at the chat with `overview_chats` before proposing it again.
 

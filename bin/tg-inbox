@@ -1996,9 +1996,17 @@ def names_of(entity) -> tuple[str, str]:
     return getattr(entity, 'first_name', None) or '', getattr(entity, 'last_name', None) or ''
 
 
+def can_be_given_back(first: str, last: str) -> bool:
+    """Whether rename_contacts, called with the name as the answer shows it, writes this very name."""
+    try:
+        return (_person_name(safe_name(first), 'first_name'), _person_name(safe_name(last), 'last_name', empty=True)) == (first, last)
+    except Fail:
+        return False
+
+
 async def t_rename_contacts(ctx: Ctx, contacts: list) -> dict:
     """Gives contacts other names, in the owner's own account: nobody else sees them."""
-    targets, want, was, notes, answers = [], {}, {}, {}, {}
+    targets, want, was, answers, flags = [], {}, {}, {}, {}
     for c in contacts:  # every contact is checked before any is renamed
         peer = await resolve_user(ctx, c['user'])
         entity = await ctx.tg.entity(peer)
@@ -2019,21 +2027,29 @@ async def t_rename_contacts(ctx: Ctx, contacts: list) -> dict:
                                 'name and the new one, and ask again')
         targets.append((peer, cid, entity, None))
         want[cid], was[cid] = (c['first_name'], c['last_name']), names_of(entity)
-    for peer, cid, _entity, _ in targets:
-        if want[cid] != was[cid]:
-            try:
-                notes[cid] = getattr(await ctx.tg.full_user(peer), 'note', None)
-            except Exception as e:  # noqa: BLE001 — without it the owner's note could be lost
-                raise Fail(ERROR, f'the note of contact {cid} could not be read ({telegram_code(e)}): nobody was '
-                                  'renamed. Try again later') from None
+
+    async def note_of(t):
+        return getattr(await ctx.tg.full_user(t[0]), 'note', None)
 
     async def act(t):
+        try:  # right before the request: it replaces the whole contact, and the owner may have just edited the note
+            note = await note_of(t)
+        except Exception as e:  # nothing was sent yet: never an unknown outcome
+            if stops_the_call(e) and not_applied(e):
+                raise
+            raise Fail(ERROR, f'the contact\'s note could not be read ({telegram_code(e)}): not renamed') from None
         with ctx.tg.renaming(t[1]):
-            answers[t[1]] = await ctx.tg.rename(t[0], *want[t[1]], getattr(t[2], 'phone', None) or '', notes[t[1]])
+            answers[t[1]] = await ctx.tg.rename(t[0], *want[t[1]], getattr(t[2], 'phone', None) or '', note)
+        try:
+            if await note_of(t) != note:
+                flags[t[1]] = 'note_changed'
+        except Exception:  # noqa: BLE001 — the name is changed already: only the check is missing
+            flags[t[1]] = 'note_unchecked'
 
     def more(t) -> dict:
         first, last = was[t[1]]
-        return {'was': {'first_name': safe_name(first), 'last_name': safe_name(last)}}
+        out = {'was': {'first_name': safe_name(first), 'last_name': safe_name(last)}}
+        return out if can_be_given_back(first, last) else {**out, 'was_inexact': True}
 
     out = await change_chats(ctx, 'rename_contacts', targets, lambda t: want[t[1]] != was[t[1]], act, 'renamed',
                              RENAMES_PER_HOUR, {}, more)
@@ -2048,6 +2064,11 @@ async def t_rename_contacts(ctx: Ctx, contacts: list) -> dict:
             item['name'] = display_name(now)
         if now is not None and (getattr(now, 'phone', None) or '') != phones[item['chat']]:
             item['phone_changed'] = True  # never the number itself
+        if item['chat'] in flags:
+            item[flags[item['chat']]] = True  # never the note itself
+    if out.get('unknown'):
+        out['note'] = ('outcome unknown for the contact marked unknown: the request left and no answer came. Look at the '
+                       'name with lookup_person before asking again; the contacts marked not_done were not touched')
     return out
 
 
@@ -3619,6 +3640,10 @@ def _chat_ids(v, name, hi):
     return [_int(c, name, -(10**15), 10**15) for c in v]
 
 
+# Blank on the screen, and yet letters, marks or symbols to Unicode, so clean() leaves them.
+BLANKS = frozenset('\u034f\u115f\u1160\u17b4\u17b5\u2800\u3164\uffa0')
+
+
 def _person_name(v, name, empty=False):
     """One line as Telegram will show it: nothing invisible, nothing it would cut."""
     if not isinstance(v, str):
@@ -3626,7 +3651,7 @@ def _person_name(v, name, empty=False):
     v = unicodedata.normalize('NFC', v).strip()
     if (not v and not empty) or len(v) > PERSON_NAME_MAX:
         raise Fail(REFUSED, f'{name} is {0 if empty else 1} to {PERSON_NAME_MAX} characters, and this one has {len(v)}')
-    if clean(v, one_line=True) != v:
+    if clean(v, one_line=True) != v or BLANKS & set(v) or (v and all(unicodedata.category(ch)[0] in 'MZ' for ch in v)):
         raise Fail(REFUSED, f'{name} is one line without invisible characters or double spaces')
     return v
 
@@ -4024,9 +4049,11 @@ TOOLS = {
                        '(tg-inbox adds none), a bot, a group, a closed chat. The contact\'s phone number and note '
                        'go back as they were. Per contact: result — renamed, unchanged, failed, unknown, '
                        'not_done — and was, the first and last name before: the same call with them takes the change '
-                       'back. unconfirmed: Telegram took the request but its answer does not show the new name — '
+                       'back, unless was_inexact is there (the old name had characters that are not shown as they are, or no '
+                       'first name: tell the owner before the call when lookup_person shows such a name). unconfirmed: Telegram took the request but its answer does not show the new name — '
                        'look with lookup_person; phone_changed: the contact\'s number is not what it was — tell the '
-                       'owner and stop; partial, stopped_by as in archive_chats. A phone that syncs its address '
+                       'owner and stop; note_changed / note_unchecked: his private note on the contact is not what it was / '
+                       'could not be read again after the change — tell him; partial, stopped_by as in archive_chats. A phone that syncs its address '
                        'book with Telegram may put its own name back later. At most '
                        f'{RENAMES_PER_HOUR} contacts an hour.' + UNTRUSTED_FIELDS,
         'schema': {'contacts': {

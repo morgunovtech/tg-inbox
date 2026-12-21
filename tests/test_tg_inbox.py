@@ -3792,7 +3792,8 @@ class RenameContacts(Flow):
 
     def test_a_name_telegram_would_cut_or_nobody_can_see_is_refused(self):
         for bad, words in (({'first': ''}, '1 to 64'), ({'first': ' '}, '1 to 64'), ({'last': 'я' * 65}, '0 to 64'),
-                           ({'last': 'а\u202eб'}, 'invisible'), ({'last': 'а\nб'}, 'one line'), ({'first': 5}, 'is text')):
+                           ({'last': 'а\u202eб'}, 'invisible'), ({'last': 'а\nб'}, 'one line'), ({'first': '\u3164'}, 'invisible'),
+                           ({'last': 'а\u2800'}, 'invisible'), ({'first': '\u0301'}, 'invisible'), ({'first': 5}, 'is text')):
             self.assertIn(words, self.error('rename_contacts', contacts=[self.line(**bad)]), bad)
         short = self.line()
         del short['current_name']
@@ -3809,17 +3810,50 @@ class RenameContacts(Flow):
             self.assertEqual({k: c[k] for k in ('unconfirmed', 'phone_changed') if k in c}, flags)
             self.assertEqual((c['result'], c['name']), ('renamed', 'Анна Л.'))
 
-    def test_a_note_that_cannot_be_read_stops_the_call_before_any_change(self):
+    def test_a_contact_whose_note_cannot_be_read_is_not_renamed(self):
         self.tg.birthdays_fail = RPCError('USER_ID_INVALID')  # the same request reads the whole profile
-        said = self.error('rename_contacts', contacts=[self.line()])
-        self.assertIn('the note of contact 11 could not be read (USER_ID_INVALID): nobody was renamed', said)
-        self.assertEqual((self.tg.renamed, self.applied('rename_contacts')), ([], []))
+        c = self.payload('rename_contacts', contacts=[self.line()])['chats'][0]
+        self.assertEqual(c['result'], 'failed')
+        self.assertIn('note could not be read (USER_ID_INVALID): not renamed', c['error'])
+        self.assertEqual(self.tg.renamed, [])
+
+    def test_the_note_is_read_again_after_the_change(self):
+        class Notes(dict):
+            def __init__(self, *answers):
+                super().__init__()
+                self.answers = list(answers)
+
+            def get(self, peer, default=None):
+                got = self.answers.pop(0)
+                if isinstance(got, Exception):
+                    raise got
+                return SimpleNamespace(note=got)
+
+        for before, after, flag in (('а', 'а', None), ('а', None, 'note_changed'), ('а', RPCError('X'), 'note_unchecked')):
+            self.tg.renamed.clear()
+            self.tg.rename_answers.clear()
+            self.tg.full_users = Notes(before, after)
+            c = self.payload('rename_contacts', contacts=[self.line()])['chats'][0]
+            self.assertEqual((c['result'], self.tg.renamed[0][4]), ('renamed', before))
+            self.assertEqual({k for k in c if k.startswith('note_')}, {flag} - {None})
+        self.tg.full_users = Notes(TimeoutError(), None, None)  # nothing was sent for the first: not an unknown outcome
+        p = self.payload('rename_contacts', contacts=[self.line(), self.line(13, 'Олег', 'Олег', 'Б.')])
+        self.assertEqual([c['result'] for c in p['chats']], ['failed', 'renamed'])
+
+    def test_an_old_name_the_same_call_cannot_give_back_is_flagged(self):
+        for first, last in (('Анна\u200e', ''), ('Анна  Б.', ''), ('', 'Л.')):
+            with mock.patch.multiple(ANNA, first_name=first, last_name=last):
+                now = inbox.display_name(ANNA)
+                c = self.payload('rename_contacts', contacts=[self.line(now=now)])['chats'][0]
+            self.assertEqual((c['result'], c.get('was_inexact')), ('renamed', True), repr(first))
 
     def test_no_answer_is_unknown_and_the_hour_has_a_limit(self):
         self.tg.rename_fails[11] = TimeoutError()
         two = [self.line(), self.line(13, 'Олег', 'Олег', 'Б.')]
         p = self.payload('rename_contacts', contacts=two)
         self.assertEqual([c['result'] for c in p['chats']], ['unknown', 'not_done'])
+        self.assertIn('lookup_person', p['note'])  # a contact without a chat is not in overview_chats
+        self.assertNotIn('overview_chats', p['note'])
         with mock.patch.object(inbox, 'RENAMES_PER_HOUR', 3):
             self.assertIn('rename_contacts: at most 3 chats an hour', self.error('rename_contacts', contacts=two))
         self.assertEqual(self.tg.renamed, [])
@@ -3828,7 +3862,8 @@ class RenameContacts(Flow):
         for word in ('rename_contacts', 'unconfirmed'):
             self.assertIn(word, inbox.INSTRUCTIONS)
         tool = next(t for t in inbox.tool_list() if t['name'] == 'rename_contacts')
-        for word in ('Only he sees it', 'current_name', 'unconfirmed', 'phone_changed', 'adds none', 'address book'):
+        for word in ('Only he sees it', 'current_name', 'unconfirmed', 'phone_changed', 'note_changed', 'note_unchecked', 'was_inexact',
+                     'adds none', 'address book'):
             self.assertIn(word, tool['description'])
         self.assertIn(' was ', inbox.NOTE)
 

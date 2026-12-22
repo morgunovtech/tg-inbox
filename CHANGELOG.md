@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.13.0 — 2026-12-22
+## 1.14.0 — 2026-12-22
 
 Stories hide by themselves. `bin/tg-inbox hide-stories on`, once, and macOS hides everyone's stories every 10 minutes, with no Claude session and no question. And one author no longer keeps everyone's stories in the row. Nothing to do on update unless you want the schedule.
 
@@ -10,6 +10,16 @@ Stories hide by themselves. `bin/tg-inbox hide-stories on`, once, and macOS hide
 - The wait Telegram asks only of accounts without Premium (`FLOOD_PREMIUM_WAIT`) stops a call like any other flood wait, in every tool. Before, it counted as a refusal of one chat and the call went on.
 - An expired session and a banned account stop a call too, in every tool, and the answer says that the session is no longer valid. Before, only a revoked or unregistered one did.
 - The descriptions of the two tools say what `stories_unchecked` counts in each: `list_stories` lists an author it has no way to address, `hide_stories` cannot change one and counts it.
+
+## 1.13.0 — 2026-12-22
+
+File names some apps send percent-encoded are readable, and the size limit of a download is yours to set. Nothing to do on update.
+
+- A name that came as `%D0%9F%D0%BE…` is shown in its own letters in every tool that shows a file. Telegram may hand such a name over already cut in the middle of a letter: the broken end is shown as `…`.
+- Only escapes that spell letters outside ASCII are decoded, so a `%` somebody typed stays. An encoded slash is shown as a look-alike (`∕`), never as a real one; the path of a downloaded file does not use the name, as before.
+- Secrets are masked, and keys and certificates in Saved Messages refused, by the decoded name: `.pem` hidden behind escapes in such a name is no longer missed.
+- New config key `media_max_mb`: the largest file `get_media` downloads, 1 to 250 MB, 50 as before when the key is left out. The limit guards time, not memory: the file goes straight to disk, but until it is there other sessions that use the same login wait and give up after a minute.
+- A refusal names the size of a document to the byte (Telegram names none for a photo), so that a copy of it can be looked for on the disk.
 
 ## 1.12.0 — 2026-12-21
 

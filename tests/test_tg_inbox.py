@@ -4458,6 +4458,22 @@ class Queue(Flow):
         self.assertEqual(len(self.tg.flow), 1)
         self.assertEqual((self.lists()[0]['done'], self.lists()[0]['cancelled']), (1, 1))
 
+    def test_a_call_that_waits_for_the_session_holds_its_chats(self):
+        self.leaving()
+        leave = self.tg.leave
+
+        async def and_decide(*a, **k):
+            await leave(*a, **k)
+            with inbox.session_lock():  # as the run holds it: the call comes no further than the wait
+                r = await inbox.call_tool('mute_chats', {'chats': [CLUB_ID, SECRET_ID], 'mute': True})
+            self.assertIn('held the session', r['content'][0]['text'])
+        with mock.patch.object(inbox, 'LOCK_WAIT', 0), mock.patch.object(self.tg, 'leave', and_decide):
+            self.work()
+        self.assertEqual(len(self.tg.flow), 1)
+        self.assertEqual((self.lists()[0]['done'], self.lists()[0]['left']), (1, 1))  # the call failed: still his list
+        self.assertEqual(self.payload('mute_chats', chats=[SECRET_ID], mute=True)['taken_out_of_queue'], 1)
+        self.assertEqual(self.lists()[0]['left'], 0)
+
     def test_a_chat_he_decides_to_keep_is_not_left(self):
         for tool, args in (('archive_chats', {'chats': [CLUB_ID], 'archive': True}), ('mute_chats', {'chats': [CLUB_ID], 'mute': True}),
                            ('edit_folder', {'folder': 'Новая', 'create': True, 'add': [CLUB_ID]})):

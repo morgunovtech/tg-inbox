@@ -2502,13 +2502,27 @@ def unqueue(tool: str, chats: set[int]) -> int:
     return len(gone)
 
 
+def hold(tool: str, args: dict) -> None:
+    """Before a call waits for the session a run may be holding: the run does not come to the chats the call
+    names. They go back to the list, and the call takes them out of it — or, refused, leaves them there.
+    Only ids are known here: a chat named by @username is taken out once the call has its turn."""
+    named = {c for c in args.get('add' if tool == 'edit_folder' else 'chats') or [] if isinstance(c, int)}
+    if tool not in OVERRULES or not named or not queue_path().exists():
+        return
+    with queue_file() as jobs:
+        for j in jobs:
+            if j['tool'] in OVERRULES[tool]:
+                j['held'] += sorted(named & set(j['taken']) - set(j['held']))
+
+
 def called_off(run: dict | None, chats: set[int]) -> set[int]:
-    """Which of these the owner has cancelled or decided otherwise since the run took them."""
+    """Which of these the owner has cancelled or decided otherwise since the run took them, or is
+    about to: a call that names them waits its turn."""
     if run is None or not chats:
         return set()
     with queue_file() as jobs:
         job = next((j for j in jobs if j['id'] == run['list']), None)
-        return set(chats) if job is None or job.get('stop') else chats & set(job['dropped'])
+        return set(chats) if job is None or job.get('stop') else chats & {*job['dropped'], *job['held']}
 
 
 async def put_into_queue(ctx: Ctx, tool: str, chats: list, needed, why_not, args: dict) -> dict:
@@ -2545,7 +2559,7 @@ async def put_into_queue(ctx: Ctx, tool: str, chats: list, needed, why_not, args
     with queue_file() as jobs:
         ahead = sum(len(j['chats']) for j in jobs if j['tool'] == tool)
         jobs.append({'id': max((j['id'] for j in jobs), default=0) + 1, 'tool': tool, 'args': args, 'account': ctx.me,
-                     'added': now, 'chats': todo, 'taken': [], 'dropped': [], 'done': 0, 'unchanged': 0, 'refused': {}, 'unknown': [],
+                     'added': now, 'chats': todo, 'taken': [], 'dropped': [], 'held': [], 'done': 0, 'unchanged': 0, 'refused': {}, 'unknown': [],
                      'expired': [], 'replaced': 0, 'cancelled': 0, 'ended': 0})
         out['list'] = jobs[-1]['id']
     per_hour = queue_size(tool)[1]
@@ -5237,6 +5251,8 @@ async def call_tool(name: str, raw_args, connect=None, scheduled: bool = False, 
                 **({'marked': [m['chat'] for m in ctx.marked]} if ctx.marked else {})}, note
 
     try:
+        if queued is None:
+            hold(name, args)
         if TOOLS[name].get('offline'):
             payload = await offline()
         elif connect is not None:
@@ -5591,7 +5607,7 @@ async def work_queue(scheduled: bool = False, connect=None) -> int:
         with queue_file() as jobs:
             for j in jobs:  # a run that was cut off: nobody saw what became of these
                 j['unknown'] += j['taken']
-                j['taken'], j['dropped'] = [], []
+                j['taken'], j['dropped'], j['held'] = [], [], []
         for tool in QUEUE_TOOLS:
             size, per_hour = queue_size(tool)
             with queue_file() as jobs:
@@ -5645,7 +5661,7 @@ def settle(job: dict, p: dict, run: dict) -> None:
     else:
         job['replaced'] += sum(1 for c in back if c in job['dropped'])
         job['chats'] = [c for c in back if c not in job['dropped']] + job['chats']
-    job['taken'], job['dropped'] = [], []
+    job['taken'], job['dropped'], job['held'] = [], [], []
 
 
 async def queue_can_run(connect=None) -> int:

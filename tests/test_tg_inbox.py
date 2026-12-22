@@ -4450,8 +4450,10 @@ class Queue(Flow):
 
         async def and_cancel(*a, **k):
             await leave(*a, **k)
-            await inbox.call_tool('queued_changes', {'cancel': [1]}, self.connect)
-        with mock.patch.object(self.tg, 'leave', and_cancel):
+            with inbox.session_lock():  # the run holds the session: a cancel neither waits for it nor needs it
+                r = await inbox.call_tool('queued_changes', {'cancel': [1]})
+            self.assertFalse(r['isError'], r)
+        with mock.patch.object(inbox, 'LOCK_WAIT', 0), mock.patch.object(self.tg, 'leave', and_cancel):
             self.work()
         self.assertEqual(len(self.tg.flow), 1)
         self.assertEqual((self.lists()[0]['done'], self.lists()[0]['cancelled']), (1, 1))
@@ -4462,6 +4464,10 @@ class Queue(Flow):
             self.leaving()
             self.assertEqual(self.payload(tool, **args)['taken_out_of_queue'], 1, tool)
             self.assertEqual(self.lists()[-1]['left'], 1, tool)
+        self.leaving()  # already in the folder: still a word to keep it
+        self.tg.filters.append(DialogFilter('Новая', include=[CLUB], id=5))
+        p = self.payload('edit_folder', folder='Новая', add=[CLUB_ID])
+        self.assertEqual((p['unchanged'], p['taken_out_of_queue']), ([CLUB_ID], 1))
         self.payload('archive_chats', chats=[11], archive=True, queue=True)
         self.payload('mute_chats', chats=[11], mute=True)  # into the archive and muted go together
         self.assertEqual(self.lists()[-1]['left'], 1)
@@ -4479,6 +4485,7 @@ class Queue(Flow):
         self.assertEqual(self.lists()[0]['left'], 2)
         self.assertEqual(self.work(connect=self.fail), (inbox.OK, ''))
         self.assertIn('asked to wait', self.error('archive_chats', chats=[13], archive=True))
+        self.assertIn('asked to wait', self.error('archive_chats', chats=[13], archive=True, queue=True))
 
     def test_a_yes_runs_out(self):
         self.payload('archive_chats', chats=[11, 12], archive=True, queue=True)

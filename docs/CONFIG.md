@@ -76,9 +76,9 @@ Telegram limits how fast an account may change its chats, and tg-inbox keeps bel
 bin/tg-inbox queue on
 ```
 
-After that Claude may pass `queue: true` to `archive_chats` and `leave_chats`, behind the same confirmation. Every chat is checked at once; the ids, never names, wait in `~/.local/state/tg-inbox/queue.json`; every 10 minutes, while the Mac is awake, macOS runs the next part by the same two tools, with the same guard, limits and journal. A chat that was closed, handed to you or made private in the meantime is left alone and named in `queued_changes`. What is not done in 48 hours is dropped, because your yes was to the chats as they were then. A later decision takes a chat out of the list, also when a run is about to come to it: archiving it, taking it out of the archive or leaving it — out of both lists; muting it by name or putting it into a folder — out of the list of chats to leave. The answer counts those in `taken_out_of_queue`.
+After that Claude may pass `queue: true` to `archive_chats` and `leave_chats`, behind the same confirmation. Every chat is checked at once; the ids, never names, wait in `~/.local/state/tg-inbox/queue.json`; every 10 minutes, while the Mac is awake, macOS runs the next part by the same two tools, with the same guard, limits and journal. A chat that was closed, handed to you or made private in the meantime is left alone and named in `queued_changes`. What is not done in 48 hours is dropped, because your yes was to the chats as they were then. A later decision takes a chat out of the list, also one a run has taken but not come to: archiving it, taking it out of the archive or leaving it — out of both lists; muting it by name or putting it into a folder — out of the list of chats to leave. The answer counts those in `taken_out_of_queue`.
 
-`queued_changes` shows how far a list is and cancels the rest; the runs, in counts, are in `~/Library/Logs/tg-inbox-queue.log`. `bin/tg-inbox queue off` stops the schedule. On another system let cron or a systemd timer run `bin/tg-inbox queue --scheduled`.
+`queued_changes` shows how far a list is and cancels the rest, at once, even while a run is at work; the runs, in counts, are in `~/Library/Logs/tg-inbox-queue.log`. `bin/tg-inbox queue off` stops the schedule. On another system let cron or a systemd timer run `bin/tg-inbox queue --scheduled`.
 
 ## Read-only
 

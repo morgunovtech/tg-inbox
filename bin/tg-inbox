@@ -2214,7 +2214,9 @@ async def t_mute_chats(ctx: Ctx, mute: bool, chats: list | None = None, folder=N
         targets = await named_chats(ctx, chats, 'mute_chats', FLOW_MAX)
         await read_mute_defaults(ctx)  # a chat with no setting of its own is muted, or not, by them
     else:
-        targets, about = await folder_chats(ctx, folder)
+        refuse_while_waiting('mute_chats')
+        with keeping_the_pause('mute_chats'):
+            targets, about = await folder_chats(ctx, folder)
     want = int(until.timestamp()) if until is not None else (MUTE_FOREVER if mute else 0)
 
     def needed(t) -> bool:
@@ -2517,6 +2519,7 @@ async def put_into_queue(ctx: Ctx, tool: str, chats: list, needed, why_not, args
                             'Without it, name fewer chats and leave queue out')
     if len(set(chats)) != len(chats):
         raise Fail(REFUSED, 'a chat is named twice')
+    refuse_while_waiting(tool)
     with keeping_the_pause(tool):
         dialogs, _filters, _cut = await every_dialog(ctx)
     known = {pid(d.entity): d for d in dialogs}
@@ -3965,9 +3968,15 @@ async def t_edit_folder(ctx: Ctx, folder, add: list | None = None, remove: list 
             removed.append(cid)
     result = {'folder': fid, 'title': title, 'created': base is None, 'added': added, 'removed': removed,
               **({'unchanged': unchanged} if unchanged else {})}
+
+    def keep(answer: dict) -> dict:
+        """A chat he puts into a folder is a chat he keeps, also when it already was there."""
+        unqueued = unqueue('edit_folder', {cid for cid, (_peer, _entity, what) in changes.items() if what == 'add'})
+        return {**answer, **({'taken_out_of_queue': unqueued} if unqueued else {})}
+
     if not added and not removed:
         result['note'] = 'nothing changed: the chats already were (or were not) in the folder'
-        return result
+        return keep(result)
     if not pinned and not include and not any(getattr(base, flag, False) for flag in RULE_FLAGS[:5]):
         raise Fail(REFUSED, f'«{title}» would be empty, and tg-inbox does not delete folders: '
                             'the owner deletes it in Telegram')
@@ -3985,10 +3994,7 @@ async def t_edit_folder(ctx: Ctx, folder, add: list | None = None, remove: list 
             raise Fail(REFUSED, f'«{title}» would hold more chats than Telegram allows (100, 200 with Premium)') from None
         raise
     result['chats_named'] = len(pinned) + len(include)
-    unqueued = unqueue('edit_folder', set(added))  # a chat he sorts is a chat he keeps
-    if unqueued:
-        result['taken_out_of_queue'] = unqueued
-    return result
+    return keep(result)
 
 
 async def t_lookup_person(ctx: Ctx, chat) -> dict:
@@ -4976,7 +4982,7 @@ TOOLS = {
         'args': {'chats': lambda v, n: _some_chats(v, n, QUEUE_MAX), 'archive': _bool, 'queue': _bool},
     },
     'queued_changes': {
-        'run': t_queued_changes, 'writes': False, 'local_files': True,
+        'run': t_queued_changes, 'writes': False, 'local_files': True, 'offline': True,
         'description': 'The lists given to archive_chats or leave_chats with queue=true: per list, left, done, '
                        'unchanged, refused (chat and why), unknown (no answer came: look before repeating), expired '
                        f'(not done in {QUEUE_HOURS} hours), replaced (named again later), cancelled, ended. wait_until: '
@@ -5199,6 +5205,12 @@ async def call_tool(name: str, raw_args, connect=None, scheduled: bool = False, 
         ctx_box['ctx'] = ctx
         return await TOOLS[name]['run'](ctx, **args)
 
+    async def offline():
+        """A tool about this machine's own files: no Telegram, no session — it must not wait for a run
+        that holds the session, since stopping that run is what it is for."""
+        ctx_box['ctx'] = ctx = Ctx(None, 0, load_config())
+        return await TOOLS[name]['run'](ctx, **args)
+
     # Reading has a deadline. A write has none: stopping one half-way would leave its outcome unknown.
     seconds = None if TOOLS[name]['writes'] else (MEDIA_SECONDS if TOOLS[name].get('local_files') else CALL_SECONDS)
 
@@ -5225,7 +5237,9 @@ async def call_tool(name: str, raw_args, connect=None, scheduled: bool = False, 
                 **({'marked': [m['chat'] for m in ctx.marked]} if ctx.marked else {})}, note
 
     try:
-        if connect is not None:
+        if TOOLS[name].get('offline'):
+            payload = await offline()
+        elif connect is not None:
             payload = await bounded(connect(work))
         else:
             with session_lock():
@@ -5244,7 +5258,7 @@ async def call_tool(name: str, raw_args, connect=None, scheduled: bool = False, 
                        **kept, 'ms': int((time.monotonic() - started) * 1000)})
         return error_result(f'internal error ({type(e).__name__}); the trace is on the server\'s stderr.{note}')
     ctx = ctx_box['ctx']
-    done = {**entry, 'phase': 'done', 'ok': True, 'account': ctx.me, 'chats': list(dict.fromkeys(ctx.chats)),
+    done = {**entry, 'phase': 'done', 'ok': True, **({'account': ctx.me} if ctx.me else {}), 'chats': list(dict.fromkeys(ctx.chats)),
             'n': count_of(payload), 'ms': int((time.monotonic() - started) * 1000)}
     if ctx.seen:  # the proof of a read, with no text: ids, a count and the newest edit
         done['seen'] = {str(chat): got for chat, got in ctx.seen.items()}

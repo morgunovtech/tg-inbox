@@ -1614,6 +1614,7 @@ class Ctx:
         self.emptied: set[int] = set()  # and the chats shown before that hold no message now
         self.saved: dict[int, int] = {}  # read_saved: {id: edit_stamp} of the messages shown whole
         self.transcribed = 0
+        self.unqueued = 0  # edit_folder: chats taken out of the queue before its request
         self.tz = config.get('tz')  # the owner's time zone; None is this machine's
         self.scanned = 0  # dialogs Telegram handed over for this call's list
         self.keeps_scan = True  # a call that writes neither uses a kept look at every chat nor leaves one
@@ -2042,6 +2043,15 @@ async def named_chats(ctx: Ctx, chats: list, tool: str, most: int) -> list[tuple
     return out
 
 
+class NotBegun(Exception):
+    """Raised by an `act` before its request: the chat is untouched and stays not_done. `cause` stops the call;
+    None: only this chat was called off."""
+
+    def __init__(self, cause: Exception | None = None):
+        super().__init__()
+        self.cause = cause
+
+
 async def change_chats(ctx: Ctx, tool: str, targets: list[tuple], needed, act, word: str, per_hour: int,
                        intent: dict, more=None, act_on_all=None) -> dict:
     """Changes the chats — in one request where Telegram has one for a list (act_on_all), else one by one,
@@ -2105,6 +2115,9 @@ async def change_chats(ctx: Ctx, tool: str, targets: list[tuple], needed, act, w
                 continue
             try:
                 await act(t)
+            except NotBegun as e:
+                item['result'], stopped = 'not_done', stop(e.cause) if e.cause else None
+                continue
             except Exception as e:  # noqa: BLE001 — sorted: this chat's refusal, a stop, or an outcome nobody saw
                 if isinstance(e, Fail):
                     item.update({'result': 'failed', 'error': str(e)})
@@ -2405,13 +2418,17 @@ async def t_leave_chats(ctx: Ctx, chats: list, invite_only: list | None = None, 
             try:
                 _dialog, _top, entity, _ = await ctx.tg.peer_dialog(t[0])
             except Exception as e:  # nothing was sent yet: never an unknown outcome
-                if isinstance(e, Fail) or (stops_the_call(e) and not_applied(e)):
+                if isinstance(e, Fail) and e.code == REFUSED:
                     raise
+                if isinstance(e, Fail) or stops_the_call(e) or not not_applied(e):  # a pause, no network: back to the list
+                    raise NotBegun(e) from None
                 raise Fail(ERROR, f'the chat could not be looked at again ({telegram_code(e)}): not left') from None
             shut = closed(entity, ctx.me, ctx.config)
             why = f'chat {t[1]} is never shown ({shut})' if shut else why_not_leave(t[1], entity, None, no_return)
             if why:
                 raise Fail(REFUSED, why)
+            if called_off(ctx.queued, {t[1]}):  # he may have spoken while the chat was looked at
+                raise NotBegun
         with ctx.tg.leaving(t[1]):
             await ctx.tg.leave(t[0])
 
@@ -2537,7 +2554,7 @@ def held_marks() -> dict:
 def holding(tool: str, args: dict):
     """While a call waits for the session and works, no run of the queue comes to the chats it names, in
     whichever list they are or get into meanwhile: he is deciding about them. The call takes them out of
-    the lists (unqueue), or is refused and leaves them there. A chat named by @username is not known by id
+    the lists (unqueue), or is refused and leaves them there (one that fails later says how many it took out). A chat named by @username is not known by id
     here: then every chat of those lists is held. A mark left by a killed process ends by itself."""
     named = args.get('add' if tool == 'edit_folder' else 'chats') or []
     if tool not in OVERRULES or not named:
@@ -4037,7 +4054,7 @@ async def t_edit_folder(ctx: Ctx, folder, add: list | None = None, remove: list 
     # that a folder is never saved while the list to leave still has its chats
     unqueued = unqueue('edit_folder', {cid for cid, (_peer, _entity, what) in changes.items() if what == 'add'})
     if unqueued:
-        result['taken_out_of_queue'] = unqueued
+        result['taken_out_of_queue'] = ctx.unqueued = unqueued
     if not added and not removed:
         result['note'] = 'nothing changed: the chats already were (or were not) in the folder'
         return result
@@ -5288,7 +5305,7 @@ async def call_tool(name: str, raw_args, connect=None, scheduled: bool = False, 
         """What a failed call had already done: for the journal, and in words for Claude."""
         if ctx is None:
             return {}, ''
-        note = ''
+        note = f' Already taken out of the queue: {ctx.unqueued} chats, they stay out.' if ctx.unqueued else ''
         if ctx.sent and 'Already sent' not in said:
             note += (' Already sent: ' + ', '.join(f'chat {s["chat"]} ({_what(s)})' for s in ctx.sent)
                      + ' — do not send those again.')

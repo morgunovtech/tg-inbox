@@ -4527,6 +4527,40 @@ class Queue(Flow):
         self.assertEqual((len(self.tg.flow), got['done'], got['left'], len(got['refused'])), (1, 1, 0, 1))
         self.assertIn('created by the owner', got['refused'][0]['error'])
 
+    def test_no_network_at_the_second_look_puts_the_chats_back(self):
+        self.leaving()
+        look, looks = self.tg.peer_dialog, []
+
+        async def then_lost(peer):
+            looks.append(peer)
+            if len(looks) > 2:  # the first look at both chats is over
+                raise ConnectionError('lost')
+            return await look(peer)
+        with mock.patch.object(self.tg, 'peer_dialog', then_lost):
+            code, out = self.work(scheduled=False)
+        got = self.lists()[0]
+        self.assertEqual((code, self.tg.flow, got['left'], 'refused' in got), (inbox.ERROR, [], 2, False), out)
+        self.assertEqual(len(looks), 3)  # the call stopped
+
+    def test_a_cancel_during_the_second_look_is_in_time(self):
+        self.leaving()
+        look, looks = self.tg.peer_dialog, []
+
+        async def and_cancel(peer):
+            looks.append(peer)
+            if len(looks) == 3:
+                await inbox.call_tool('queued_changes', {'cancel': [1]})
+            return await look(peer)
+        with mock.patch.object(self.tg, 'peer_dialog', and_cancel):
+            self.work()
+        got = self.lists()[0]
+        self.assertEqual((self.tg.flow, got['left'], got['cancelled'], 'refused' in got), ([], 0, 2, False))
+
+    def test_a_folder_telegram_refuses_says_what_left_the_queue(self):
+        self.leaving()
+        self.tg.save_fails = 'DIALOG_FILTERS_TOO_MUCH'
+        self.assertIn('taken out of the queue: 1', self.error('edit_folder', folder='Новая', add=[CLUB_ID], create=True))
+
     def test_an_approval_that_ran_out_stops_a_run_too(self):
         self.leaving()
         later = time.time() + inbox.QUEUE_HOURS * 3600 + 60

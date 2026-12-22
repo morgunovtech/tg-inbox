@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.16.0 — 2026-12-22
+
+A draft starts from the whole story, not from the last ten messages. On update: copy `agents/tg-triage.md` again if you use it. No new rule for `permissions.ask`: the new tool only reads.
+
+- New tool `brief_people`: in one call, for up to 5 people, who they are, how the last 12 months of the chat went (pauses over 30 days and who was silent), promises of both sides with dates, their questions that seem to be left open, your own apologies, documents sent in the whole chat, scheduled texts, the newest messages and how the matter began. Marks nothing read.
+- Promises, questions and apologies are found by wording: they are candidates with message ids, not verdicts. What was not covered is flagged: `older_unchecked`, `left_out`, `spoken_unchecked`, `files_unchecked`, `scheduled_unchecked`, `start_unchecked`, `namesakes_unchecked`.
+- A brief opens a reply only when it showed every message that is new to you. Otherwise it says `new_not_shown`, and `send_replies` refuses until `read_chat` has shown the chat.
+- When Telegram asks for a pause half-way, the people already done are given, the rest are named in `not_read`, and `wait_seconds` says how long to wait.
+
 ## 1.15.2 — 2026-12-22
 
 The queue no longer stops at every short pause. Nothing to do on update.

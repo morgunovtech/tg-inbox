@@ -4,8 +4,8 @@
 
 The queue no longer stops at every short pause. Nothing to do on update.
 
-- A run of the queue waits out the short pauses Telegram asks for between chats, 40 seconds in all, and goes on: leaving groups one after another brings a pause of a few seconds after almost each one, and every run used to end there. After a pause the chat is checked again, and a cancel given meanwhile is in time. A longer pause ends the run and is remembered, as before. A call Claude makes itself does not wait.
-- `archive_chats`: when Telegram refuses the list and the chats go one by one, each is looked at again first, and one that was closed to tg-inbox meanwhile is left alone.
+- A run of the queue waits out the short pauses Telegram asks for between changes, those that end within 40 seconds of its start, and goes on: leaving groups one after another brings a pause of a few seconds after almost each one, and every run used to end there. After a pause the chat and the config are checked again: a cancel, a chat added to `exclude` or `read_only` set meanwhile is in time. A longer pause ends the run and is remembered, as before. A call Claude makes itself does not wait.
+- `archive_chats`: when Telegram refuses the list and the chats go one by one, each is looked at again first, and one that was closed to tg-inbox meanwhile, in Telegram or in the config, is left alone. So is a queued chat to leave.
 - A queued list whose 48 hours end during a run counts what is left as `expired` at once, not at the next look.
 - CONFIG and both READMEs say how to stop a cron job or a systemd timer that works the queue or hides stories: `queue off` and `hide-stories off` know only the schedule of macOS.
 

@@ -4293,8 +4293,7 @@ class ArchiveChats(Flow):
             if len(looks) == 4:  # the first look at all three is over
                 write_config({'account_id': ME, 'exclude': [12]})
             return await look(peer)
-        with mock.patch.object(self.tg, 'peer_dialog', closed_meanwhile), \
-                mock.patch.object(inbox, 'closed', lambda e, me, _c, real=inbox.closed: real(e, me, inbox.load_config())):
+        with mock.patch.object(self.tg, 'peer_dialog', closed_meanwhile):
             p = self.payload('archive_chats', chats=[13, 11, 12], archive=True)
         self.assertEqual([c['result'] for c in p['chats']], ['archived', 'failed', 'failed'])
         self.assertIn('never shown', p['chats'][2]['error'])
@@ -4405,7 +4404,7 @@ class Queue(Flow):
 
     def test_a_wait_puts_the_chats_back_and_holds_the_next_run(self):
         self.payload('archive_chats', chats=[11, 12], archive=True, queue=True)
-        self.tg.flow_fails[11] = FloodWaitError('FLOOD_WAIT_900')
+        self.tg.flow_fails[11] = self.pause(900)
         self.assertEqual(self.work()[0], inbox.OK)
         self.assertEqual(self.lists()[0]['left'], 2)
         self.assertEqual(self.work(connect=self.fail), (inbox.OK, ''))
@@ -4690,7 +4689,7 @@ class Queue(Flow):
 
     def pausing(self, pauses, meanwhile=None):
         """Telegram answers the next leaves with these pauses; what was slept is returned, nobody sleeps."""
-        slept, leave = [], self.tg.leave
+        slept, leave, move, clock = [], self.tg.leave, self.tg.move, time.monotonic
 
         async def sleep(seconds):
             slept.append(seconds)
@@ -4698,10 +4697,17 @@ class Queue(Flow):
                 await meanwhile()
 
         async def or_pause(*a, **k):
-            if pauses:
-                raise self.pause(pauses.pop(0))
+            if pauses and (seconds := pauses.pop(0)):
+                raise self.pause(seconds)
             await leave(*a, **k)
-        for patcher in (mock.patch.object(inbox.asyncio, 'sleep', sleep), mock.patch.object(self.tg, 'leave', or_pause)):
+
+        async def move_or_pause(*a, **k):
+            if pauses and (seconds := pauses.pop(0)):
+                raise self.pause(seconds)
+            await move(*a, **k)
+        for patcher in (mock.patch.object(inbox.asyncio, 'sleep', sleep), mock.patch.object(self.tg, 'leave', or_pause),
+                        mock.patch.object(self.tg, 'move', move_or_pause),
+                        mock.patch.object(inbox.time, 'monotonic', lambda: clock() + sum(slept))):
             patcher.start()
             self.addCleanup(patcher.stop)
         return slept
@@ -4722,7 +4728,40 @@ class Queue(Flow):
         got = self.lists()[0]
         self.assertEqual((slept, self.tg.flow, got['left']), ([21], [], 2))
         self.assertGreater(inbox.wait_until('leave_chats'), 0)
-        self.assertLess(inbox.QUEUE_PAUSES, inbox.LOCK_WAIT)
+        self.assertLess(inbox.QUEUE_PATIENCE, inbox.LOCK_WAIT)
+
+    def test_a_pause_on_the_whole_list_is_waited_out_too(self):
+        self.payload('archive_chats', chats=[11, 12, 13], archive=True, queue=True)
+
+        async def close():
+            write_config({'account_id': ME, 'exclude': [12]})
+        slept = self.pausing([6], close)
+        self.work()
+        got = self.lists()[0]
+        self.assertEqual((slept, self.tg.moves, got['done'], got['left']), ([7], [2], 2, 1))
+        self.work()
+        self.assertEqual([r['chat'] for r in self.lists()[0]['refused']], [12])
+
+    def test_both_lists_share_the_patience_of_a_run(self):
+        self.leaving()
+        self.payload('archive_chats', chats=[11, 12], archive=True, queue=True)
+        slept = self.pausing([25, 0, 25])  # 0: this request goes through
+        self.work()
+        self.assertEqual((slept, self.tg.moves), ([26], [2]))
+        self.assertGreater(inbox.wait_until('leave_chats'), 0)
+
+    def test_a_chat_closed_or_writing_switched_off_during_a_pause_is_not_left(self):
+        for config in ({'exclude': [CLUB_ID, SECRET_ID]}, {'exclude_folders': ['Нет такой']}, {'read_only': True}):
+            with self.subTest(config):
+                self.setUp()
+                self.leaving()
+
+                async def change(config=config):
+                    write_config({'account_id': ME, **config})
+                self.pausing([6], change)
+                self.work()
+                self.assertEqual(self.tg.flow, [])
+                self.doCleanups()
 
     def test_a_pause_at_the_second_look_is_waited_out_too(self):
         self.leaving()

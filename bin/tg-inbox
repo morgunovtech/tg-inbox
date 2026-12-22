@@ -202,8 +202,8 @@ QUEUE_MAX = 500        # chats in one archive_chats or leave_chats with queue=tr
 QUEUE_HOURS = 48       # how long the owner's yes to a queued change holds: what is left then is dropped
 WAIT_LOOK = 30 * 86400  # seconds of the journal looked through for a pause Telegram asked for
 HOLD_SECONDS = 900     # how long a call that never came back keeps the queue off the chats it named
-QUEUE_PAUSES = 40      # seconds of short pauses one run of the queue waits out, in all: less than LOCK_WAIT, so that a call
-                       # that waits for the session meanwhile still gets it
+QUEUE_PATIENCE = 40    # seconds from the start of a run of the queue within which a pause has to end to be waited out: a
+                       # run holds the session, and other calls wait LOCK_WAIT for it
 QUEUE_KEEP = 7 * 86400  # seconds a finished list stays in queued_changes
 FOREVER_YEARS = 5      # a mute that ends later than this is «forever» (Telegram's own is 2038)
 MUTE_FOREVER = 2**31 - 1  # Telegram's «until» of a mute with no end
@@ -2055,6 +2055,19 @@ class NotBegun(Exception):
         self.cause = cause
 
 
+async def read_config_again(ctx: Ctx) -> None:
+    """The owner may have closed a chat, or all writing, since the call began."""
+    try:
+        config = load_config()
+        if config['read_only']:
+            raise Fail(REFUSED, READ_ONLY)
+        if config['exclude_folders']:
+            close_folders(config, own_folders(await ctx.tg.folders()))
+    except Exception as e:  # noqa: BLE001 — what is closed is not known: nothing more is touched
+        raise NotBegun(e) from None
+    ctx.config = config
+
+
 async def look_again(ctx: Ctx, t: tuple, refusal=lambda _entity: None) -> None:
     """One more look at a chat right before its own request: the changes before it took their time, and it may
     have been closed, or the owner may have spoken. Raises when the chat is not to be touched."""
@@ -2066,6 +2079,7 @@ async def look_again(ctx: Ctx, t: tuple, refusal=lambda _entity: None) -> None:
         if isinstance(e, Fail) or stops_the_call(e) or not not_applied(e):  # a pause, no network: back to the list
             raise NotBegun(e) from None
         raise Fail(ERROR, f'the chat could not be looked at again ({telegram_code(e)}): not changed') from None
+    await read_config_again(ctx)
     shut = closed(entity, ctx.me, ctx.config)
     why = f'chat {t[1]} is never shown ({shut})' if shut else refusal(entity)
     if why:
@@ -2082,8 +2096,8 @@ async def change_chats(ctx: Ctx, tool: str, targets: list[tuple], needed, act, w
     code), unknown (the request left and no answer came) or not_done (the call stopped before it,
     or the owner took it out of the queue meanwhile). An unknown outcome, a wait
     Telegram asks for or a dead session stops the call there; nothing is retried, with one exception:
-    a run of the queue waits out short pauses, QUEUE_PAUSES seconds in all, and comes to the same chat
-    again — Telegram did not carry out what it answered with a pause."""
+    a run of the queue waits out a pause that ends within QUEUE_PATIENCE seconds of the run's start and
+    asks again — Telegram did not carry out what it answered with a pause."""
     todo = [t for t in targets if needed(t)]
     planned_ids = {t[1] for t in todo}
     off = called_off(ctx.queued, planned_ids)
@@ -2102,7 +2116,7 @@ async def change_chats(ctx: Ctx, tool: str, targets: list[tuple], needed, act, w
         if ctx.queued is not None:
             ctx.queued['began'] = True
     results, stopped, until = [], None, 0
-    patience = QUEUE_PAUSES if ctx.queued is not None else 0
+    patient_until = ctx.queued['patient_until'] if ctx.queued is not None else 0
     whole = None  # what the one request for all of them came to; None: each goes by itself
 
     def stop(e) -> str:
@@ -2112,27 +2126,30 @@ async def change_chats(ctx: Ctx, tool: str, targets: list[tuple], needed, act, w
             until = int(time.time() + seconds) + 1
         return telegram_code(e) + (f' ({int(seconds)} s)' if seconds else '')
 
-    async def act_with_patience(t) -> None:
-        nonlocal patience
+    async def patiently(request, chats: set[int]) -> None:
         while True:
             try:
-                return await act(t)
+                return await request()
             except Exception as e:  # only a short pause is dealt with here
                 cause = e.cause if isinstance(e, NotBegun) else e
                 pause = int(getattr(cause, 'seconds', None) or 0) + 1
-                if type(cause).__name__ not in FLOOD_WAITS or pause > patience:
+                if type(cause).__name__ not in FLOOD_WAITS or time.monotonic() + pause > patient_until:
                     raise
-            patience -= pause
             await asyncio.sleep(pause)
-            if called_off(ctx.queued, {t[1]}):  # he may have spoken during the pause
+            await read_config_again(ctx)  # what was closed or said during the pause counts
+            off.update(called_off(ctx.queued, chats))
+            off.update(t[1] for t in todo if t[1] in chats and closed(t[2], ctx.me, ctx.config))
+            if chats <= off:
                 raise NotBegun
 
     try:
         if act_on_all and len(todo) > 1:
             whole = 'unknown'  # until an answer comes
             try:
-                await act_on_all(todo)
+                await patiently(lambda: act_on_all([t for t in todo if t[1] not in off]), {t[1] for t in todo})
                 whole = word
+            except NotBegun as e:
+                whole, stopped = 'not_done', stop(e.cause) if e.cause else None
             except Exception as e:  # noqa: BLE001 — sorted as below
                 if not not_applied(e):
                     stopped = type(e).__name__
@@ -2154,7 +2171,7 @@ async def change_chats(ctx: Ctx, tool: str, targets: list[tuple], needed, act, w
                 item['result'] = 'not_done'
                 continue
             try:
-                await act_with_patience(t)
+                await patiently(lambda t=t: act(t), {cid})
             except NotBegun as e:
                 item['result'], stopped = 'not_done', stop(e.cause) if e.cause else None
                 continue
@@ -5738,6 +5755,7 @@ async def work_queue(scheduled: bool = False, connect=None) -> int:
             for j in jobs:  # a run that was cut off: nobody saw what became of these
                 j['unknown'] += j['taken']
                 j['taken'], j['dropped'] = [], []
+        patient_until = time.monotonic() + QUEUE_PATIENCE  # for both lists together
         for tool in QUEUE_TOOLS:
             size, per_hour = queue_size(tool)
             with queue_file() as jobs:
@@ -5749,7 +5767,8 @@ async def work_queue(scheduled: bool = False, connect=None) -> int:
                 taken = [c for c in job['chats'] if c not in held][:room]
                 job['chats'] = [c for c in job['chats'] if c not in taken]
                 job['taken'] = taken
-                number, args, run = job['id'], dict(job['args']), {'list': job['id'], 'account': job['account'], 'began': False, 'refused': {}}
+                number, args, run = job['id'], dict(job['args']), {'list': job['id'], 'account': job['account'], 'began': False, 'refused': {},
+                                                                  'patient_until': patient_until}
             if 'invite_only' in args:
                 args['invite_only'] = [c for c in args['invite_only'] if c in taken]
             answer = await call_tool(tool, {'chats': taken, **args}, connect, queued=run)

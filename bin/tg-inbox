@@ -5191,6 +5191,7 @@ def stories_on(connect=None) -> int:
     if sys.platform != 'darwin':
         raise Fail(REFUSED, '`hide-stories on` sets up launchd, which only macOS has: elsewhere have cron or a systemd '
                             'timer run `tg-inbox hide-stories --scheduled`')
+    load_config()  # one that cannot be read is named as that, not as «read-only»
     if read_only():
         raise Fail(REFUSED, f'hide-stories: {READ_ONLY}')
     agent = stories_agent()

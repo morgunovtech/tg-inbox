@@ -5005,6 +5005,8 @@ class HideStoriesByItself(Flow):
         self.assertNotIn(FAKE_HASH.encode(), inbox.stories_plist().read_bytes())
         with mock.patch.dict(os.environ, {'TG_INBOX_READ_ONLY': '1'}):
             self.assertIn('read-only', self.schedule(lambda: inbox.stories_on(self.connect))[0])
+        inbox.config_path().write_text('{')
+        self.assertNotIn('read-only', self.schedule(lambda: inbox.stories_on(self.connect))[0])
 
     def test_no_schedule_is_left_when_it_could_not_work(self):
         result, calls, _ = self.schedule(lambda: inbox.stories_on(self.offline))

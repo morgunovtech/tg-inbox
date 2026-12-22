@@ -4459,20 +4459,42 @@ class Queue(Flow):
         self.assertEqual((self.lists()[0]['done'], self.lists()[0]['cancelled']), (1, 1))
 
     def test_a_call_that_waits_for_the_session_holds_its_chats(self):
+        """Taken by the run or still in the list, named by id or by @username: the run does not come to them
+        while the call waits; the call refused, they are in the list as before."""
+        everyone = list(self.tg.dialog_list)
+        for named in ([SECRET_ID], ['@club']):
+            self.leaving()
+            with inbox.holding('mute_chats', {'chats': named}):
+                self.work()
+                left = self.lists()[-1]['left']
+                self.assertEqual(left, 1 if named == [SECRET_ID] else 2, named)
+                self.assertNotIn(('leave', SECRET_ID), self.tg.flow)
+            self.payload('queued_changes', cancel=[self.lists()[-1]['list']])
+            self.tg.dialog_list, self.tg.flow = list(everyone), []
+            inbox.drop_scan()
         self.leaving()
-        leave = self.tg.leave
 
-        async def and_decide(*a, **k):
-            await leave(*a, **k)
-            with inbox.session_lock():  # as the run holds it: the call comes no further than the wait
-                r = await inbox.call_tool('mute_chats', {'chats': [CLUB_ID, SECRET_ID], 'mute': True})
-            self.assertIn('held the session', r['content'][0]['text'])
-        with mock.patch.object(inbox, 'LOCK_WAIT', 0), mock.patch.object(self.tg, 'leave', and_decide):
-            self.work()
-        self.assertEqual(len(self.tg.flow), 1)
-        self.assertEqual((self.lists()[0]['done'], self.lists()[0]['left']), (1, 1))  # the call failed: still his list
-        self.assertEqual(self.payload('mute_chats', chats=[SECRET_ID], mute=True)['taken_out_of_queue'], 1)
-        self.assertEqual(self.lists()[0]['left'], 0)
+        async def connect(work):
+            with inbox.holding('edit_folder', {'folder': 'Люди', 'add': [CLUB_ID]}):
+                return await work(self.tg)
+        self.work(connect=connect)
+        self.assertEqual((self.tg.flow, self.lists()[-1]['left']), ([('leave', SECRET_ID)], 1))
+        self.work()
+        self.assertIn(('leave', CLUB_ID), self.tg.flow)  # nobody holds it any more
+
+    def test_a_real_call_holds_until_it_ends(self):
+        self.leaving()
+        seen = []
+
+        async def connect(work):
+            with inbox.queue_file() as jobs:
+                seen.append(inbox.held_now(jobs[0]))
+            return await work(self.tg)
+        asyncio.run(inbox.call_tool('mute_chats', {'chats': [4242, CLUB_ID], 'mute': True}, connect))  # refused
+        with inbox.queue_file() as jobs:
+            self.assertEqual((seen, jobs[0]['held'], len(jobs[0]['chats'])), ([{CLUB_ID}], {}, 2))
+            jobs[0]['held']['killed'] = {'chats': [CLUB_ID], 'until': time.time() - 1}
+            self.assertEqual(inbox.held_now(jobs[0]), set())
 
     def test_a_chat_he_decides_to_keep_is_not_left(self):
         for tool, args in (('archive_chats', {'chats': [CLUB_ID], 'archive': True}), ('mute_chats', {'chats': [CLUB_ID], 'mute': True}),

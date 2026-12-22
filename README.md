@@ -123,7 +123,7 @@ uv run --no-project --python 3.12 --with telethon==1.46.0 --with morgunov-botkit
 
 ## Removing it completely
 
-If the schedule of `hide-stories` or `queue` is on, run `bin/tg-inbox hide-stories off` and `bin/tg-inbox queue off` first. Then go through the table above, starting with `logout`, and delete your local clone.
+If the schedule of `hide-stories` or `queue` is on, run `bin/tg-inbox hide-stories off` and `bin/tg-inbox queue off` first; a cron job or a systemd timer you set for them yourself, remove where you set it. Then go through the table above, starting with `logout`, and delete your local clone.
 
 ## License
 

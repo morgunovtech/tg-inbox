@@ -31,7 +31,7 @@ You ask: «What do I need to answer in Telegram?» Claude comes back with one nu
 
 **What Claude reads goes to the model** behind your Claude Code, under your provider's terms: chat names, last messages and the text of the chats it opens. tg-inbox itself talks only to Telegram. Telegram's login codes are never shown. To keep a chat or a folder out, name it in the [config](docs/CONFIG.md#keys); archiving does not hide it.
 
-**What it can miss.** A triage covers the newest 500 chats and the last 14 days unless you ask for more days. An overdue promise of yours is found up to 60 days back only in a private chat where it is still the last message. The archive is looked at when you ask. Promises are recognised by common Russian and English phrases, so an unusual one can slip by. When a list of chats is cut short, tg-inbox says so; a search returns up to 50 messages and does not say that there are more.
+**What it can miss.** A triage covers the newest 500 chats and the last 14 days unless you ask for more days. An overdue promise of yours is found up to 60 days back only in a private chat where it is still the last message. The archive is looked at when you ask. Promises are recognised by common Russian and English phrases, so an unusual one can slip by. A search returns up to 50 messages. When a list of chats or a search is cut short, tg-inbox says so.
 
 More: [how the limits are enforced](docs/SAFETY.md), [the threat model and how to report a vulnerability](SECURITY.md).
 
@@ -75,7 +75,7 @@ mkdir -p ~/.config/tg-inbox
    ```json
    {"permissions": {"ask": ["mcp__tg-inbox__send_replies", "mcp__tg-inbox__fix_sent", "mcp__tg-inbox__mark_read", "mcp__tg-inbox__transcribe", "mcp__tg-inbox__edit_folder", "mcp__tg-inbox__archive_chats", "mcp__tg-inbox__mute_chats", "mcp__tg-inbox__leave_chats", "mcp__tg-inbox__rename_contacts", "mcp__tg-inbox__hide_stories", "mcp__tg-inbox__delete_saved"]}}
    ```
-5. Check the setup. It works offline and names what is missing, except two things: the file modes of `telegram.env` (step 1) and the connection to Claude Code, which `claude mcp list` shows.
+5. Check the setup. It works offline and names what is missing, except the connection to Claude Code, which `claude mcp list` shows.
    ```bash
    bin/tg-inbox doctor
    ```

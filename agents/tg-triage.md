@@ -36,7 +36,7 @@ The flags are evidence, not verdicts. `promises` are candidates by wording: a la
 
 ## Say what you did not look at
 
-Whenever an answer carries `scan_limit_reached` (with `scan_limit_in`: which list), `not_looked_at`, `not_read`, `truncated`, `hidden_by`, `hidden_closed`, `partial`, `greeted_unchecked`, `elsewhere_unchecked`, `my_last_unchecked`, `birthdays_unchecked`, `birthday_unchecked`, `my_reaction_unchecked`, `folder_unchecked`, `chats_unchecked`, `muted_unchecked`, `closed_skipped`, `left_for_next_call` or `context: unavailable`, tell the owner what was left out and offer to look. Past any of them never say «nothing else» or «that is all».
+Whenever an answer carries `scan_limit_reached` (with `scan_limit_in`: which list), `not_looked_at`, `not_read`, `truncated`, `hidden_by`, `hidden_closed`, `partial`, `greeted_unchecked`, `elsewhere_unchecked`, `my_last_unchecked`, `birthdays_unchecked`, `birthday_unchecked`, `my_reaction_unchecked`, `folder_unchecked`, `chats_unchecked`, `muted_unchecked`, `closed_skipped`, `left_for_next_call` or `context: unavailable`, tell the owner what was left out and offer to look. Past any of them never say «nothing else» or «that is all». A search with `truncated` did not see every match, so `found: 0` there is not «no such message»: narrow it with `chat` or `days`. With `my_last_unchecked` in `waiting_for_reply`, a person without `my_last` may be waiting on a promise of the owner's: read the chat before you draft or call it noise.
 
 ## One pass
 

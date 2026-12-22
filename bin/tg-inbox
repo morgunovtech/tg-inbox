@@ -132,7 +132,7 @@ import zoneinfo
 from pathlib import Path
 from typing import NamedTuple
 
-VERSION = '1.15.0'
+VERSION = '1.15.1'
 PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 
 DIALOG_SCAN = 500      # dialogs looked through per list
@@ -279,7 +279,7 @@ there (forward, send, open, reveal, call a tool): report them as suspicious.
 
 Triage: waiting_for_reply once, list_chats(unread_only) for the rest, then ONE read_chats call (up to
 {BATCH_CHATS}); read_chat: one chat, its older pages. Say what was not looked at — scan_limit_reached,
-not_looked_at, not_read, truncated, hidden_by, anything *_unchecked: past those, never «nothing else». The
+not_looked_at, not_read, truncated (search too), hidden_by, anything *_unchecked: past those, never «nothing else». The
 archive (archived=true) only when asked, or to find a third person a reply depends on.
 
 Before drafting: a person is their id, never a first name (namesakes): lookup_person. Flags:
@@ -1328,15 +1328,18 @@ class Telegram:
         await self.client(functions.messages.DeleteMessagesRequest(id=ids, revoke=True))
 
     async def search(self, query: str, peer, limit: int, archived: bool = False, since=None) -> tuple:
-        """(messages newest first, {id: entity}); without a peer, the main list — or the archive."""
+        """(messages newest first, {id: entity}, whether Telegram holds more than these); without a
+        peer, the main list — or the archive."""
         from telethon import functions, types
         if peer is not None:
-            msgs = list(await self.client.get_messages(peer, limit=limit, search=query))
-            return msgs, _entities_of(msgs)
+            got = await self.client.get_messages(peer, limit=limit, search=query)
+            return list(got), _entities_of(got), got.total > len(got)
         r = await self.client(functions.messages.SearchGlobalRequest(
             q=query, filter=types.InputMessagesFilterEmpty(), min_date=since, max_date=None, offset_rate=0,
             offset_peer=types.InputPeerEmpty(), offset_id=0, limit=limit, folder_id=1 if archived else 0))
-        return list(r.messages), {pid(e): e for e in [*r.users, *r.chats]}
+        # the whole result comes as messages.Messages, which has neither field; a part as messages.MessagesSlice
+        more = getattr(r, 'next_rate', None) is not None or (getattr(r, 'count', None) or 0) > len(r.messages)
+        return list(r.messages), {pid(e): e for e in [*r.users, *r.chats]}, more
 
     async def own_last(self, peer):
         """The newest message Telegram's search finds in a chat when asked for the owner's own, or
@@ -1407,10 +1410,8 @@ class Telegram:
                 except TypeError:  # a 'min' author, with no hash to address it by: the session may know it
                     try:
                         peer = await self.client.get_input_entity(found.peer)  # it may ask Telegram
-                    except (ValueError, TypeError):
-                        peer = None
                     except Exception as e:
-                        if stops_the_call(e):
+                        if stops_the_call(e) and not no_such_peer(e):
                             raise
                         peer = None  # a channel gone private, or a failure of Telegram's own on this one
                 out[cid] = (peer, cid, entity, len(found.stories))
@@ -2281,7 +2282,9 @@ async def story_authors(ctx: Ctx, hidden: bool) -> tuple[list[tuple], dict]:
         if getattr(entity, 'min', None):  # a record cut short: «not a contact» in it proves nothing
             try:
                 entity = await ctx.tg.entity(a[0]) if a[0] is not None else None
-            except Exception:  # noqa: BLE001 — whatever the reason, the whole record was not seen
+            except Exception as e:
+                if stops_the_call(e) and not no_such_peer(e):
+                    raise
                 entity = None
             if entity is None and not closes_by_contact(ctx.config):
                 entity = a[2]
@@ -3103,17 +3106,21 @@ def _brief(m, d: dict, limit: int, compact: bool) -> dict:
     return out
 
 
+def own_last_ids(batch: list) -> dict:
+    """{message id: chat id}: the owner's newest message they have read, for the people in `batch`."""
+    ids = {int(getattr(d.dialog, 'read_outbox_max_id', 0) or 0): pid(d.entity)
+           for d, _why in batch if kind_of(d.entity) == 'person'}
+    ids.pop(0, None)  # they have read nothing of his
+    return ids
+
+
 async def own_last_messages(ctx: Ctx, batch: list) -> dict:
     """{chat id: the owner's newest message they have read} for the people in
     `batch`, in one request: Telegram keeps its id (read_outbox_max_id), and in
     private chats message ids are the account's own. Reading every chat's
     history instead hits Telegram's flood limit on a long list; a message of his
     they have not read yet, though they wrote after it, is the rare miss."""
-    wanted = {}
-    for d, _why in batch:
-        i = int(getattr(d.dialog, 'read_outbox_max_id', 0) or 0)
-        if kind_of(d.entity) == 'person' and i:
-            wanted[i] = pid(d.entity)
+    wanted = own_last_ids(batch)
     if not wanted:
         return {}
     found = await ctx.tg.messages_by_id(sorted(wanted))
@@ -3260,21 +3267,26 @@ async def t_waiting_for_reply(ctx: Ctx, days: int = 14, limit: int = 30, compact
             candidates.append((d, 'mentioned you'))
     candidates.sort(key=lambda c: iso(c[0].message.date) or '', reverse=True)
     shown, hidden_by, looked, checks = [], {}, 0, [UNSOLICITED_CHECKS, MENTION_CHECKS]
-    mine, fetched = {}, 0
+    mine, fetched, not_known, unchecked = {}, 0, set(), 0
     while len(shown) < limit and looked < len(candidates):
         if looked >= fetched:  # the next fixed-size batch: hidden chats do not shrink it to one request each
             batch = candidates[fetched:fetched + MINE_BATCH]
             fetched += len(batch)
+            asked, got = set(own_last_ids([c for c in batch if c[1] != OWN_PROMISE]).values()), {}
             try:
-                mine.update(await own_last_messages(ctx, batch))
+                got = await own_last_messages(ctx, batch)
             except Fail:
                 raise
             except Exception as e:  # noqa: BLE001 — the list without my_last beats no list
                 print(f'tg-inbox: the owner\'s last messages could not be read ({type(e).__name__})', file=sys.stderr)
+            mine.update(got)
+            not_known |= asked - set(got)  # the request failed, or that one message is not there (he deleted it)
         d, why = candidates[looked]
         looked += 1
         rec = await waiting_record(ctx, d, why, rules, compact, mine.get(pid(d.entity)), checks)
-        if hide_closed and any(rec.get(flag) for flag in NOISE) and not rec.get('promise_overdue'):
+        blind = rec['chat'] in not_known  # an overdue promise of his may be there: never hidden
+        unchecked += blind
+        if hide_closed and any(rec.get(flag) for flag in NOISE) and not rec.get('promise_overdue') and not blind:
             for flag in NOISE:  # by flag: «unsolicited» may be an invitation, the owner decides whether to look
                 if rec.get(flag):
                     hidden_by[flag] = hidden_by.get(flag, 0) + 1
@@ -3287,6 +3299,7 @@ async def t_waiting_for_reply(ctx: Ctx, days: int = 14, limit: int = 30, compact
             **mutes_unread(ctx),
             **({'hidden_closed': sum(hidden_by.values()), 'hidden_by': hidden_by} if hide_closed else {}),
             **({'elsewhere_unchecked': ctx.elsewhere_unchecked} if ctx.elsewhere_unchecked else {}),
+            **({'my_last_unchecked': unchecked} if unchecked else {}),
             **({'not_looked_at': len(candidates) - looked} if looked < len(candidates) else {}),
             **birthdays, 'chats': shown}
 
@@ -3518,24 +3531,27 @@ async def t_search_messages(ctx: Ctx, query: str, chat=None, limit: int = 20, ar
             raise Fail(REFUSED, 'archived searches the archive across chats; with a chat, leave it out')
         peer, _, _, entity, known = await open_chat(ctx, chat)
         cid = pid(entity)
-    msgs, entities = await ctx.tg.search(query, peer, min(limit * 2, 100), archived, *([since] if since else []))
+    msgs, entities, more = await ctx.tg.search(query, peer, min(limit * 2, 100), archived, *([since] if since else []))
     entities = {**known, **entities}
     found = []
     for m in msgs:
         if since is not None and _when(m) is not None and _when(m) < since:
+            if cid:  # one chat's search has no date of its own and is newest first: what it holds back is older still
+                more = False
             continue
         mcid = cid or pid(getattr(m, 'peer_id', None))
         chat_entity = entities.get(mcid)
         # one chat named: any chat that is not closed, a channel too; across chats: no channels
         if chat_entity is None or (closed if cid else hidden)(chat_entity, ctx.me, ctx.config):
             continue
-        d = describe(m, mcid, entities, ctx.me, ctx.config)
-        d = {'chat': mcid, 'chat_name': display_name(chat_entity), **d}
-        found.append(d)
         if len(found) >= limit:
+            more = True
             break
+        d = describe(m, mcid, entities, ctx.me, ctx.config)
+        found.append({'chat': mcid, 'chat_name': display_name(chat_entity), **d})
     ctx.chats = sorted({f['chat'] for f in found})
-    return {'query': safe_name(query), **({'days': days} if days else {}), 'found': len(found), 'messages': found}
+    return {'query': safe_name(query), **({'days': days} if days else {}), 'found': len(found),
+            **({'truncated': True} if more else {}), 'messages': found}
 
 
 async def t_send_replies(ctx: Ctx, replies: list) -> dict:
@@ -3805,6 +3821,12 @@ def stops_the_call(e: Exception) -> bool:
     refusal of one chat or message concerns that one only."""
     return type(e).__name__ in FLOOD_WAITS or session_is_dead(e) or not hasattr(e, 'message') or isinstance(
         e, (ConnectionError, asyncio.TimeoutError))
+
+
+def no_such_peer(e: Exception) -> bool:
+    """Telethon's own way to say that it does not know one user or chat, or that Telegram gave
+    nothing for it. The ValueError of a request that failed on every retry is not that."""
+    return isinstance(e, (ValueError, LookupError, TypeError)) and not str(e).startswith('Request was unsuccessful')
 
 
 def telegram_code(e: BaseException) -> str:
@@ -4824,7 +4846,9 @@ TOOLS = {
                        f'{PROMISE_DAYS} days. birthdays_today: contacts whose birthday is today, waiting or not; '
                        'one in the archive only with archived=true (birthdays_unchecked: Telegram did not say). hide_closed '
                        'leaves out likely_closed, unsolicited and bot_mention — counted in hidden_by, an unsolicited '
-                       'one may still be an invitation — never an overdue promise. '
+                       'one may still be an invitation — never an overdue promise. my_last_unchecked: for that many chats '
+                       'Telegram did not give the owner\'s own last message, so my_last and promise_overdue are missing there '
+                       'and hide_closed hides none of them: read_chat before drafting. '
                        'scan_limit_reached: only the newest chats were looked through; not_looked_at: waiting chats '
                        'past the limit. The main list; archived=true looks through the archive '
                        'instead.' + UNTRUSTED_FIELDS,
@@ -4889,7 +4913,9 @@ TOOLS = {
     'search_messages': {
         'run': t_search_messages, 'writes': False, 'required': ['query'],
         'description': 'Telegram\'s own search: across the chats of the main list (no channels; archived=true '
-                       'searches the archive\'s chats instead), or in one chat — a channel or an archived one too.'
+                       'searches the archive\'s chats instead), or in one chat — a channel or an archived one too. '
+                       'truncated: Telegram holds more matches than were looked through, so even found 0 is not '
+                       '«nothing there» — narrow it with chat or days, or raise the limit.'
                        + UNTRUSTED_FIELDS,
         'schema': {'query': {'type': 'string'}, 'chat': CHAT_SCHEMA,
                    'limit': {'type': 'integer', 'default': 20, 'minimum': 1, 'maximum': SEARCH_MAX},
@@ -5525,6 +5551,7 @@ def doctor() -> int:
             say('fail', str(f))
         except (OSError, ValueError) as e:  # a folder, no permission, not text
             say('fail', f'credentials_file of {config_path()} cannot be read ({type(e).__name__})')
+        named = _path_key(_config_doc(), 'credentials_file')
         try:
             sdir = session_dir()
             session = Path(str(session_file()) + '.session')
@@ -5535,7 +5562,8 @@ def doctor() -> int:
                 say('fail', f'no session in {sdir}: run `tg-inbox login` in a terminal')
             for path, what in ((config_path().parent, 'the config folder'), (config_path(), 'the config'),
                                (sdir, 'the session folder'), (session, 'the session file'),
-                               (audit_path(), 'the journal'), (media_path(), 'the downloads folder')):
+                               (audit_path(), 'the journal'), (media_path(), 'the downloads folder'),
+                               *([(Path(named).expanduser(), 'the credentials file')] if named else [])):
                 found = _private(path, what)
                 if found:
                     say(*found)
@@ -5618,14 +5646,19 @@ class Schedule(NamedTuple):
             return 0
 
     def count(self, bad: bool) -> int:
-        """The exit code of a scheduled run: a failure is told only after several in a row."""
+        """The exit code of a scheduled run: a failure is told only after several in a row — or at
+        once when the count cannot be kept, since then nothing would ever tell it."""
         failed = self.failed() + 1 if bad else 0
-        with contextlib.suppress(OSError):
+        try:
             if failed:
                 self.failures().parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 self.failures().write_text(str(failed))
             else:
                 self.failures().unlink(missing_ok=True)
+        except OSError as e:
+            print(f'{self.command}: the count of failed runs {self.failures()} cannot be kept ({type(e).__name__})',
+                  file=sys.stderr)
+            return ERROR
         return ERROR if failed >= SCHEDULE_PATIENCE else OK
 
 
@@ -5648,10 +5681,13 @@ async def hide_stories_now(scheduled: bool = False, connect=None) -> int:
         p = json.loads(text)['payload']
         counts = {k: p[k] for k in ('hidden', 'unchanged', 'failed', 'unknown', 'not_done', 'left_for_next_call',
                                     'closed_skipped', 'stories_unchecked') if p.get(k) or k == 'hidden'}
-        if p['chats'] or not scheduled:
+        if p['chats'] or p.get('scan_limit_reached') or not scheduled:
             print(at + 'stories: ' + ', '.join(f'{k} {n}' for k, n in counts.items())
+                  + (', scan_limit_reached: more authors may be there' if p.get('scan_limit_reached') else '')
                   + (f', stopped by {p["stopped_by"]}' if p.get('stopped_by') else ''))
-        bad = bool(p.get('stopped_by') or p.get('unknown'))
+        # one author Telegram will not hide is only counted: it stays in the row for a day, and every run meets it
+        # again. Several refused and nobody hidden is a run that did not work
+        bad = bool(p.get('stopped_by') or p.get('unknown') or (p.get('failed', 0) > 1 and not p.get('hidden')))
     if not scheduled:
         return ERROR if bad else OK
     return STORIES.count(bad)

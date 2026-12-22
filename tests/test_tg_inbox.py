@@ -2536,7 +2536,8 @@ class BriefPeople(Base):
         self.assertEqual([a['id'] for a in p['my_apologies']], [5])
 
     def test_an_answer_that_opens_with_a_hello_or_an_apology_is_an_answer(self):
-        for answer, still_open in (('Прости, в пятницу не смогу', False), ('Привет! Смета триста тысяч, начнём в понедельник', False),
+        for answer, still_open in (('Прости, в пятницу не смогу', True), ('Извини, совсем закрутился на этой неделе', True),
+                                   ('Привет! Смета триста тысяч, начнём в понедельник', False),
                                    ('Привет! Да, смогу', True), ('Прости', True)):
             self.talk(11, Msg(1, 'Сможешь в пятницу?', ago=9 * self.DAY), Msg(2, answer, out=True, ago=8.9 * self.DAY),
                       Msg(3, 'Другое', out=True, ago=3 * self.DAY))
@@ -2668,8 +2669,31 @@ class BriefPeople(Base):
         d = self.talk(11, *(Msg(1000 + i, 'x', out=i > 20, ago=dt.timedelta(minutes=count - i)) for i in range(count)))
         d.dialog.read_inbox_max_id, d.dialog.unread_count = 1005, 15
         self.assertNotIn('seen_up_to', self.brief())
-        d.dialog.read_inbox_max_id, d.dialog.unread_count = 1020, 0
+        d.dialog.read_inbox_max_id, d.dialog.unread_count = 1060, 0
         self.assertIn('seen_up_to', self.brief())
+        d.dialog.read_inbox_max_id = 1005  # the count is older than the messages: it proves nothing
+        self.assertNotIn('seen_up_to', self.brief())
+
+    def test_a_withheld_message_of_his_closes_no_question(self):
+        self.talk(11, Msg(1, 'Сможешь?', ago=9 * self.DAY), Msg(2, 'x', out=True, ago=8.9 * self.DAY, fwd=Fwd(PeerUser(93372553))))
+        self.assertEqual(self.brief()['open_questions'][0]['my_next']['id'], 2)
+
+    def test_the_time_of_a_brief_runs_from_the_start_of_the_call(self):
+        self.talk(11, Msg(105, 'Когда?'))
+        self.talk(12, Msg(201, 'Когда?'))
+        clock, real = [], inbox.asyncio.timeout
+
+        def timeout(left):
+            clock.append(left)
+            return real(left)
+
+        async def slow(work):
+            await asyncio.sleep(0.2)  # connecting
+            return await work(self.tg)
+        with mock.patch.object(inbox.asyncio, 'timeout', timeout):
+            asyncio.run(inbox.call_tool('brief_people', {'chats': [11, 12]}, connect=slow))
+        self.assertIsNone(clock[0])  # nobody done yet: the call's own limit holds
+        self.assertLess(clock[1], inbox.CALL_SECONDS - inbox.BRIEF_SPARE - 0.15)
 
     def test_a_pause_telegram_asks_for_keeps_who_is_done(self):
         self.talk(11, Msg(105, 'Когда будет готово?'))

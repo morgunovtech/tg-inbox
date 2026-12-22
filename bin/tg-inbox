@@ -166,7 +166,7 @@ PAUSE_DAYS = 30        # a silence longer than this is a pause of the talk
 TOPIC_DAYS = 7         # and after one longer than this a new matter is taken to begin
 TOPIC_SHOWN = 5        # messages shown from the start of a matter that began before the page
 TOPIC_CHARS = 500      # characters of each
-COURTESY_WORDS = 3     # a hello or an apology with no more words than this besides may be no answer
+COURTESY_WORDS = 3     # a hello with no more words than this besides may be no answer
 ANSWER_DAYS = 2        # a question the owner wrote something after within so many days is taken as answered
 SCHEDULED_LOOK_DAYS = 14  # how far back the journal is searched for texts tg-inbox scheduled
 JOURNAL_BLOCK = 65536  # bytes of the journal read at a time, from its end
@@ -1651,6 +1651,7 @@ class Ctx:
         self.group_recent: dict[int, list] = {}
         self.tops: dict | None = None
         self.greet_reads = GREET_READS
+        self.deadline = time.monotonic() + CALL_SECONDS  # when a call that reads is stopped (call_tool sets it)
         self.waits_stop = False  # a brief: a pause Telegram asks for ends the call wherever it is met
         self.common: dict[int, tuple] = {}  # {person: (shared groups, how many in all)}, asked once in a call
         self.elsewhere_unchecked = 0
@@ -4257,19 +4258,18 @@ def excerpt(m, d: dict) -> dict:
 
 def question_candidates(msgs, described: list[dict]) -> list[dict]:
     """Their messages that ask something and that the owner seems to have left open: he did not reply to that very
-    message, and wrote nothing but hellos and apologies within ANSWER_DAYS after it. An apology or a hello with
-    a few more words («Прости, закрутился», «Привет! Да, смогу») may be an answer or not: the question stays,
-    and `my_next` names his first message after it that says anything more than hello and sorry."""
+    message, and wrote nothing but hellos and apologies within ANSWER_DAYS after it. A message with an apology in it, a hello
+    with a few more words («Привет! Да, смогу») and a withheld one may be an answer or not: the question stays, and `my_next` names his first message after it that says anything more than hello and sorry."""
     replied = {d.get('reply_to') for d in described if d['from'] == 'me'}
     out, following, answer = [], None, None  # his next message that says something, and the next that surely does
     for m, d in zip(reversed(msgs), reversed(described), strict=True):
         text = d.get('text')
         if d['from'] == 'me':
-            polite, words = is_greeting(text) or bool(APOLOGY.search(text or '')), beyond_courtesy(text)
-            if not polite or words:
+            sorry, words = bool(APOLOGY.search(text or '')), beyond_courtesy(text)
+            if words or not (sorry or is_greeting(text)):
                 following = m
-            if not polite or words > COURTESY_WORDS:
-                answer = m
+                if not (sorry or d.get('withheld')) and (words > COURTESY_WORDS or not is_greeting(text)):
+                    answer = m
             continue
         if d.get('withheld') or m.id in replied or not asks(text):
             continue
@@ -4382,7 +4382,7 @@ async def brief_chat(ctx: Ctx, cid: int, limit: int) -> dict:
         if d.get('unread') is False:
             del d['unread']
     page, missed = shown_page(msgs, described, read_up_to, limit)
-    if older and msgs[0].id > read_up_to and int(getattr(dialog, 'unread_count', 0) or 0) > 0:
+    if older and msgs[0].id > read_up_to:  # whatever unread_count said: the list is older than the messages
         missed = max(missed, 1)  # unread ones may lie before all that was looked at
     year = next((i for i, m in enumerate(msgs) if _when(m) >= now - dt.timedelta(days=BRIEF_DAYS)), len(msgs))
     first = min(year, page)  # a chat silent for a year still has its last page
@@ -4472,7 +4472,7 @@ async def t_brief_people(ctx: Ctx, chats: list, limit: int = 15) -> dict:
         if out and time.monotonic() - started > BRIEF_SECONDS:
             stopped = {'not_read': chats[i:]}
             break
-        left = CALL_SECONDS - BRIEF_SPARE - (time.monotonic() - started)  # past it the whole call would be lost
+        left = ctx.deadline - BRIEF_SPARE - time.monotonic()  # past it the whole call would be lost
         try:
             async with asyncio.timeout(left if out else None) as clock:
                 rec = await brief_person(ctx, chat, limit)
@@ -5687,6 +5687,7 @@ async def call_tool(name: str, raw_args, connect=None, scheduled: bool = False, 
         ctx = Ctx(account, me_id, config)
         ctx.queued = queued
         ctx.keeps_scan = not TOOLS[name]['writes']
+        ctx.deadline = ctx_box.get('deadline', ctx.deadline)  # connecting took a part of the time
         ctx_box['ctx'] = ctx
         return await TOOLS[name]['run'](ctx, **args)
 
@@ -5702,6 +5703,7 @@ async def call_tool(name: str, raw_args, connect=None, scheduled: bool = False, 
     async def bounded(run):
         if seconds is None:
             return await run
+        ctx_box['deadline'] = time.monotonic() + seconds
         try:
             return await asyncio.wait_for(run, seconds)
         except TimeoutError:

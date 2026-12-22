@@ -4284,6 +4284,21 @@ class ArchiveChats(Flow):
         self.assertEqual(self.tg.moves, [3])  # and not repeated one by one
         self.assertEqual(self.applied('archive_chats')[1]['unknown'], [11, 12, 13])
 
+    def test_a_chat_closed_since_the_list_was_refused_is_left_alone(self):
+        self.tg.flow_fails[11] = True  # the list refused, then one by one
+        look, looks = self.tg.peer_dialog, []
+
+        async def closed_meanwhile(peer):
+            looks.append(peer)
+            if len(looks) == 4:  # the first look at all three is over
+                write_config({'account_id': ME, 'exclude': [12]})
+            return await look(peer)
+        with mock.patch.object(self.tg, 'peer_dialog', closed_meanwhile), \
+                mock.patch.object(inbox, 'closed', lambda e, me, _c, real=inbox.closed: real(e, me, inbox.load_config())):
+            p = self.payload('archive_chats', chats=[13, 11, 12], archive=True)
+        self.assertEqual([c['result'] for c in p['chats']], ['archived', 'failed', 'failed'])
+        self.assertIn('never shown', p['chats'][2]['error'])
+
     def test_no_answer_to_one_chat_stops_the_call_there(self):
         self.tg.flow_fails.update({11: True, 12: ConnectionError('lost')})  # the list refused, then one by one
         p = self.payload('archive_chats', chats=[13, 11, 12, 14], archive=True)
@@ -4666,6 +4681,86 @@ class Queue(Flow):
         self.assertEqual(self.work(connect=self.fail), (inbox.OK, ''))
         self.assertIn('asked to wait', self.error('archive_chats', chats=[13], archive=True))
         self.assertIn('asked to wait', self.error('archive_chats', chats=[13], archive=True, queue=True))
+
+    @staticmethod
+    def pause(seconds):
+        e = FloodWaitError('FLOOD_WAIT')
+        e.seconds = seconds
+        return e
+
+    def pausing(self, pauses, meanwhile=None):
+        """Telegram answers the next leaves with these pauses; what was slept is returned, nobody sleeps."""
+        slept, leave = [], self.tg.leave
+
+        async def sleep(seconds):
+            slept.append(seconds)
+            if meanwhile:
+                await meanwhile()
+
+        async def or_pause(*a, **k):
+            if pauses:
+                raise self.pause(pauses.pop(0))
+            await leave(*a, **k)
+        for patcher in (mock.patch.object(inbox.asyncio, 'sleep', sleep), mock.patch.object(self.tg, 'leave', or_pause)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return slept
+
+    def test_the_queue_waits_out_a_short_pause(self):
+        self.leaving()
+        slept = self.pausing([6, 6])
+        code, out = self.work(scheduled=False)
+        got = self.lists()[0]
+        self.assertEqual((code, slept, got['done'], got['left']), (inbox.OK, [7, 7], 2, 0), out)
+        self.assertEqual(len(self.tg.flow), 2)  # each chat once
+        self.assertEqual(inbox.wait_until('leave_chats'), 0)
+
+    def test_the_queue_waits_only_so_long_in_all(self):
+        self.leaving()
+        slept = self.pausing([20, 20])
+        self.work()
+        got = self.lists()[0]
+        self.assertEqual((slept, self.tg.flow, got['left']), ([21], [], 2))
+        self.assertGreater(inbox.wait_until('leave_chats'), 0)
+        self.assertLess(inbox.QUEUE_PAUSES, inbox.LOCK_WAIT)
+
+    def test_a_pause_at_the_second_look_is_waited_out_too(self):
+        self.leaving()
+        slept = self.pausing([])
+        look, looks = self.tg.peer_dialog, []
+
+        async def pause_once(peer):
+            looks.append(peer)
+            if len(looks) == 3:
+                raise self.pause(6)
+            return await look(peer)
+        with mock.patch.object(self.tg, 'peer_dialog', pause_once):
+            self.work()
+        self.assertEqual((slept, self.lists()[0]['done']), ([7], 2))
+
+    def test_a_cancel_during_a_pause_is_in_time(self):
+        self.leaving()
+
+        async def cancel():
+            await inbox.call_tool('queued_changes', {'cancel': [1]})
+        self.pausing([6], cancel)
+        self.work()
+        got = self.lists()[0]
+        self.assertEqual((self.tg.flow, got['left'], got['cancelled']), ([], 0, 2))
+
+    def test_a_call_of_claudes_does_not_wait(self):
+        self.payload('overview_chats')
+        slept = self.pausing([6])
+        p = self.payload('leave_chats', chats=[CLUB_ID])
+        self.assertEqual((slept, p['left'], p['not_done']), ([], 0, 1))
+        self.assertIn('wait_until', p)
+
+    def test_a_yes_that_runs_out_during_a_run_is_expired_at_once(self):
+        job = {'added': time.time() - inbox.QUEUE_HOURS * 3600 - 5, 'chats': [], 'taken': [1, 2], 'dropped': [2], 'done': 0,
+               'unchanged': 0, 'refused': {}, 'unknown': [], 'expired': [9], 'replaced': 0, 'cancelled': 0}
+        inbox.settle(job, {'chats': [{'chat': 1, 'result': 'not_done'}, {'chat': 2, 'result': 'not_done'}]},
+                     {'began': True, 'refused': {}})
+        self.assertEqual((job['chats'], job['expired'], job['replaced']), ([], [9, 1], 1))
 
     def test_a_yes_runs_out(self):
         self.payload('archive_chats', chats=[11, 12], archive=True, queue=True)

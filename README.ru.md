@@ -123,7 +123,7 @@ uv run --no-project --python 3.12 --with telethon==1.46.0 --with morgunov-botkit
 
 ## Полное удаление
 
-Если включено расписание `hide-stories` или `queue`, сначала выполните `bin/tg-inbox hide-stories off` и `bin/tg-inbox queue off`. Потом пройдите по таблице выше, начав с `logout`, и удалите папку с кодом.
+Если включено расписание `hide-stories` или `queue`, сначала выполните `bin/tg-inbox hide-stories off` и `bin/tg-inbox queue off`; задание cron или таймер systemd, если вы настроили их сами, уберите там, где настраивали. Потом пройдите по таблице выше, начав с `logout`, и удалите папку с кодом.
 
 ## Лицензия
 

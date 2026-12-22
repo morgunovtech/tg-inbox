@@ -5172,14 +5172,33 @@ class Doctor(Base):
             self.assertNotIn(secret, out)
         self.assertFalse(inbox.audit_path().exists())  # doctor is not a call: no journal line
 
-    def test_the_schedule_of_hide_stories_is_named_with_its_failures(self):
-        self.assertNotIn('launchd', self.run_doctor()[1])
-        inbox.stories_plist().parent.mkdir(parents=True)
-        inbox.stories_plist().write_bytes(b'')
-        self.assertIn('hidden every 10 minutes by launchd', self.run_doctor()[1])
-        inbox.stories_failures().parent.mkdir(parents=True, exist_ok=True)
-        inbox.stories_failures().write_text(str(inbox.STORIES_PATIENCE))
-        self.assertIn('the last 6 scheduled runs of hide-stories failed', self.run_doctor()[1])
+    def test_the_schedule_of_hide_stories_is_named_and_launchd_is_asked_whether_it_runs(self):
+        said = SimpleNamespace(returncode=0, stdout='\tlast exit code = (never exited)\n')
+        with mock.patch.object(inbox, 'launchctl', side_effect=lambda *_: said) as launchctl:
+            self.assertNotIn('hide-stories', self.run_doctor()[1])
+            launchctl.assert_not_called()  # no schedule, no question
+            inbox.stories_plist().parent.mkdir(parents=True)
+            inbox.stories_plist().write_bytes(b'broken')
+            self.assertIn('cannot be read', self.run_doctor()[1])
+
+            def runs(program):
+                inbox.stories_plist().write_bytes(inbox.plistlib.dumps({'ProgramArguments': [str(program)]}))
+            runs(Path(self.tmp.name) / 'moved' / 'tg-inbox')
+            self.assertIn('which is not there', self.run_doctor()[1])
+            runs(inbox.__file__)
+            for text in ('\tlast exit code = (never exited)\n', '\tlast exit code = 0\n'):
+                said.stdout = text
+                self.assertIn('hidden every 10 minutes by launchd', self.run_doctor()[1])
+            said.stdout = '\tlast exit code = 127\n'  # uv is gone: the script never started, so nothing counted it
+            self.assertIn('ended with code 127', self.run_doctor()[1])
+            said.returncode = 113
+            self.assertIn('launchd does not have it', self.run_doctor()[1])
+            inbox.stories_failures().parent.mkdir(parents=True, exist_ok=True)
+            inbox.stories_failures().write_text(str(inbox.STORIES_PATIENCE))
+            self.assertIn('its last 6 runs failed', self.run_doctor()[1])
+        with mock.patch.object(inbox, 'launchctl', side_effect=FileNotFoundError):  # not a Mac
+            inbox.stories_failures().unlink()
+            self.assertIn('launchd cannot be asked', self.run_doctor()[1])
 
     def test_each_missing_rule_is_named(self):
         self.set_up()

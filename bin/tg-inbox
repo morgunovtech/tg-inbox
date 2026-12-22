@@ -5120,9 +5120,9 @@ def doctor() -> int:
             files = sum(1 for f in media_path().iterdir() if f.is_file())
             say('ok', f'{files} downloaded file(s) in {media_path()}; those older than a day go when the server starts')
     if stories_plist().exists():
-        failed = failures_in_a_row()
-        if failed >= STORIES_PATIENCE:
-            say('warn', f'the last {failed} scheduled runs of hide-stories failed: {stories_log()} says why')
+        trouble = stories_trouble()
+        if trouble:
+            say('warn', f'the schedule of hide-stories does not work: {trouble}')
         else:
             say('ok', f'stories are hidden every {STORIES_EVERY // 60} minutes by launchd (`tg-inbox hide-stories off` stops it)')
     if config is None:  # writes are off until the config is fixed; whether they stay off after is unknown
@@ -5200,6 +5200,28 @@ async def hide_stories_now(scheduled: bool = False, connect=None) -> int:
 
 def launchctl(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(['/bin/launchctl', *args], capture_output=True, text=True, timeout=30, check=False)
+
+
+def stories_trouble() -> str:
+    """Why the schedule that is set does not hide stories; empty: it does. launchd is asked, because a
+    run that could not even start — the clone moved, uv gone — leaves no count of its own."""
+    failed = failures_in_a_row()
+    if failed >= STORIES_PATIENCE:
+        return f'its last {failed} runs failed, {stories_log()} says why'
+    try:
+        program = Path(plistlib.loads(stories_plist().read_bytes())['ProgramArguments'][0])
+        asked = launchctl('print', f'gui/{os.getuid()}/{STORIES_LABEL}')
+    except (OSError, subprocess.SubprocessError, ValueError, LookupError, TypeError, plistlib.InvalidFileException) as e:
+        return f'{stories_plist()} cannot be read or launchd cannot be asked ({type(e).__name__})'
+    again = '`tg-inbox hide-stories on` sets it up again'
+    if not program.is_file():
+        return f'it runs {program}, which is not there; {again}'
+    if asked.returncode:
+        return f'launchd does not have it; {again}'
+    code = re.search(r'^\s*last exit code = (\d+)', asked.stdout, re.MULTILINE)  # «(never exited)»: it has not run yet
+    if code and code[1] != '0':
+        return f'its last run ended with code {code[1]}, {stories_log()} may say why; {again}'
+    return ''
 
 
 def stories_agent() -> dict:

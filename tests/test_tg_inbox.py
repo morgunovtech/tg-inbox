@@ -2532,8 +2532,18 @@ class BriefPeople(Base):
                   Msg(7, 'Смотри https://example.com/?q=1', ago=20 * self.DAY),  # a link asks nothing
                   Msg(8, 'Подскажи адрес', ago=2 * self.DAY))
         p = self.brief()
-        self.assertEqual([(q['id'], q.get('my_next', {}).get('id')) for q in p['open_questions']], [(3, 6), (8, None)])
+        self.assertEqual([(q['id'], q.get('my_next', {}).get('id')) for q in p['open_questions']], [(3, 5), (8, None)])
         self.assertEqual([a['id'] for a in p['my_apologies']], [5])
+
+    def test_an_answer_that_opens_with_a_hello_or_an_apology_is_an_answer(self):
+        for answer, still_open in (('Прости, в пятницу не смогу', False), ('Привет! Смета триста тысяч, начнём в понедельник', False),
+                                   ('Привет! Да, смогу', True), ('Прости', True)):
+            self.talk(11, Msg(1, 'Сможешь в пятницу?', ago=9 * self.DAY), Msg(2, answer, out=True, ago=8.9 * self.DAY),
+                      Msg(3, 'Другое', out=True, ago=3 * self.DAY))
+            got = self.brief().get('open_questions', [])
+            self.assertEqual(bool(got), still_open, answer)
+            if got:  # a short one may be the answer: it is the one named
+                self.assertEqual(got[0]['my_next']['id'], 3 if answer == 'Прости' else 2, answer)
 
     def test_a_question_he_replied_to_is_not_open(self):
         answer = Msg(3, 'Да', out=True, ago=10 * self.DAY)
@@ -2582,6 +2592,14 @@ class BriefPeople(Base):
         self.assertEqual(len(self.tg.history_calls), inbox.BRIEF_PAGES)
         self.assertEqual((h['looked_at'], h['older_unchecked']), (inbox.HISTORY_MAX * inbox.BRIEF_PAGES, True))
         self.assertEqual(h['more_before'], h['first']['id'])
+
+    def test_a_pause_and_a_matter_over_the_edge_of_the_year_are_whole(self):
+        self.talk(11, Msg(1, 'Поможешь?', ago=370 * self.DAY), *(Msg(10 + i, 'x', out=i % 2 == 0, ago=(9 - i / 10) * self.DAY) for i in range(20)))
+        pause = self.brief()['history']['pauses'][0]
+        self.assertEqual((pause['after_id'], pause['days'], pause['silent']), (1, 361, 'me'))
+        self.talk(11, *(Msg(10 + i, f'дело {i}', out=i % 2 == 0, ago=(400 - i / 10) * self.DAY) for i in range(40)))
+        p = self.brief()
+        self.assertEqual((p['messages'][0]['id'], p['topic']['messages'][0]['id'], p['topic']['not_shown']), (35, 10, 20))
 
     def test_a_year_that_was_reached_is_not_unchecked(self):
         self.talk(11, *(Msg(i, 'x', out=i % 2 == 0, ago=(702 - 5 * i) * self.DAY) for i in range(1, 131)))
@@ -2640,6 +2658,11 @@ class BriefPeople(Base):
         self.assertTrue(p['messages'][0]['cut'] and p['new_not_shown'] == 1)
         self.assertNotIn('seen_up_to', p)
 
+    def test_a_new_message_that_is_withheld_opens_no_send(self):
+        self.talk(11, Msg(1, 'Да', out=True), Msg(2, 'тайна', fwd=Fwd(PeerUser(93372553))))
+        p = self.brief()
+        self.assertEqual((p['new_not_shown'], 'seen_up_to' in p), (1, False))
+
     def test_unread_ones_before_all_that_was_looked_at_open_no_send(self):
         count = inbox.HISTORY_MAX * inbox.BRIEF_PAGES + 50
         d = self.talk(11, *(Msg(1000 + i, 'x', out=i > 20, ago=dt.timedelta(minutes=count - i)) for i in range(count)))
@@ -2659,6 +2682,35 @@ class BriefPeople(Base):
         self.tg.histories[11] = [Msg(105, 'Когда будет готово?')]
         with mock.patch.object(inbox.traceback, 'print_exc'):
             self.assertTrue(self.call('brief_people', chats=[12, 11])['isError'])  # nobody done: the call fails
+
+    def test_a_pause_met_beside_the_chat_stops_the_brief_too(self):
+        for chat, last in ((11, 105), (12, 201), (13, 301)):
+            self.talk(chat, Msg(last, 'Когда?'))
+        real = inbox.answered_elsewhere
+
+        async def waits(ctx, peer, person, since):
+            if person == 12:
+                raise FloodWaitError('FLOOD_WAIT_X')
+            return await real(ctx, peer, person, since)
+        with mock.patch.object(inbox, 'answered_elsewhere', waits):
+            p = self.payload('brief_people', chats=[11, 12, 13])
+            self.assertEqual((len(p['chats']), p['not_read'], p['wait_seconds']), (1, [12, 13], 30))
+            self.assertIn('unavailable', self.payload('read_chat', chat=12)['context'])  # read_chat goes on, as before
+
+    def test_a_person_who_hangs_does_not_lose_those_already_done(self):
+        self.talk(11, Msg(105, 'Когда?'))
+        self.talk(12, Msg(201, 'Когда?'))
+        real = self.tg.scheduled_list
+
+        async def hangs(peer):
+            if len(self.tg.history_calls) > 1:
+                await asyncio.sleep(30)
+            return await real(peer)
+        self.tg.scheduled_list = hangs
+        with mock.patch.object(inbox, 'BRIEF_SPARE', inbox.CALL_SECONDS - 0.3):
+            p = self.payload('brief_people', chats=[11, 12])
+        self.assertEqual((len(p['chats']), p['not_read']), (1, [12]))
+        self.assertEqual(list(self.journal()[-1]['seen']), ['11'])
 
     def test_one_person_telegram_refuses_does_not_lose_the_others(self):
         self.talk(11, Msg(105, 'Когда будет готово?'))

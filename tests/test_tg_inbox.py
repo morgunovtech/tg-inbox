@@ -2531,6 +2531,8 @@ class GetMedia(Base):
         said = self.error('get_media', chat=11, message_id=101)
         self.assertIn(f'is {big} bytes, over the 50 MB limit', said)  # to the byte: a copy on the disk is looked for by it
         self.assertIn('media_max_mb', said)
+        self.tg.messages[(11, 105)] = Msg(105, '', media=pdf('huge.pdf', size=inbox.MEDIA_CEILING_MB * 2**20 + 1))
+        self.assertNotIn('media_max_mb', self.error('get_media', chat=11, message_id=105))  # raising it would not help
         write_config({'account_id': ME, 'media_max_mb': 51})
         self.assertEqual(self.payload('get_media', chat=11, message_id=101)['size'], big)
         write_config({'account_id': ME, 'media_max_mb': 1})

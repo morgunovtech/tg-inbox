@@ -8,7 +8,7 @@ File names some apps send percent-encoded are readable, and the size limit of a 
 - Only escapes that spell letters outside ASCII are decoded, so a `%` somebody typed stays. An encoded slash is shown as a look-alike (`∕`), never as a real one; the path of a downloaded file does not use the name, as before.
 - Secrets are masked, and keys and certificates in Saved Messages refused, by the decoded name: `.pem` hidden behind escapes in such a name is no longer missed.
 - New config key `media_max_mb`: the largest file `get_media` downloads, 1 to 250 MB, 50 as before when the key is left out. The limit guards time, not memory: the file goes straight to disk, but until it is there other sessions that use the same login wait and give up after a minute.
-- A refusal names the size of the file to the byte, so that a copy of it can be looked for on the disk.
+- A refusal names the size of a document to the byte (Telegram names none for a photo), so that a copy of it can be looked for on the disk.
 
 ## 1.12.0 — 2026-12-21
 

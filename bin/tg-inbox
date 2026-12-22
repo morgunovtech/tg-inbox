@@ -4049,9 +4049,12 @@ async def t_delete_saved(ctx: Ctx, message_ids: list[int]) -> dict:
 
 
 def over_limit(limit: int, size: int | None = None) -> Fail:
-    """The refusal of a file too big to download; the size to the byte: a copy of it may be on the disk."""
+    """The refusal of a file too big to download; the size to the byte, when Telegram named it
+    (a photo has none): a copy of it may be on the disk."""
     is_ = f'is {size} bytes, ' if size else 'is '
-    way = f' (or the owner raises media_max_mb in the config, up to {MEDIA_CEILING_MB})' if limit < MEDIA_CEILING_MB * 2**20 else ''
+    ceiling = MEDIA_CEILING_MB * 2**20
+    way = f' (or the owner raises media_max_mb in the config, up to {MEDIA_CEILING_MB})' \
+        if limit < ceiling and (size or 0) <= ceiling else ''
     return Fail(REFUSED, f'the file {is_}over the {limit // 2**20} MB limit: open it in Telegram{way}')
 
 

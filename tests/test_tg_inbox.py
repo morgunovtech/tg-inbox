@@ -3873,6 +3873,13 @@ class CompactOverview(Flow):
         self.assertRegex(line['last'], r'^\d{4}-\d\d-\d\d$')
         self.assertFalse({'kind', 'folders', 'username', 'muted', 'archived', 'unread'} & set(line))
         self.assertIn('kind', self.payload('overview_chats', compact=True)['chats'][0])
+        with mock.patch.object(inbox, 'OWN_LOOKUPS', 0):  # not looked at is not «never wrote»
+            p = self.payload('overview_chats', compact=True, refresh=True, kinds=['supergroup'])
+        self.assertEqual(p['my_last_unchecked'], sum('my_last_unchecked' in c for c in p['chats']))
+        self.assertTrue(p['my_last_unchecked'])
+        rec = {'chat': 1, 'name': 'А', 'kind': 'person', 'last_date': None, 'contact': True, 'muted': True, 'muted_until': 'x'}
+        self.assertEqual({k: inbox.compact_record(rec, None).get(k) for k in ('contact', 'muted_until')},
+                         {'contact': True, 'muted_until': 'x'})
         self.assertIn('compact=true', self.error('overview_chats', limit=101))
         self.assertIn(SECRET_ID, inbox.shown_by_overview(ME))  # as good a proof for leave_chats
 
@@ -4324,7 +4331,7 @@ class Queue(Flow):
         with mock.patch.object(inbox, 'FLOW_MAX', 2):
             code, out = self.work()
         self.assertEqual((code, self.tg.moves), (inbox.OK, [2]))
-        self.assertIn('archived 2, left 1', out)
+        self.assertIn('archived 2, waiting 1', out)
         self.assertNotIn('Анна', out)
         self.assertEqual((self.lists()[0]['left'], self.lists()[0]['done']), (1, 2))
         self.work()
@@ -4406,6 +4413,72 @@ class Queue(Flow):
         inbox.settle(job, {'chats': [{'chat': 1, 'result': 'left'}, {'chat': 2, 'result': 'not_done'},
                                      {'chat': 3, 'result': 'not_done'}]}, {'refused': {}, 'began': True})
         self.assertEqual((job['done'], job['chats'], job['cancelled'], job['taken']), (1, [], 6, []))
+
+    def during(self, *calls):
+        """A connection that Claude's own calls get to first."""
+        async def connect(work):
+            for tool, args in calls:
+                r = await inbox.call_tool(tool, args, self.connect)
+                self.assertFalse(r['isError'], r)
+            return await work(self.tg)
+        return connect
+
+    def leaving(self):
+        self.payload('overview_chats')
+        self.payload('leave_chats', chats=[CLUB_ID, SECRET_ID], invite_only=[SECRET_ID], queue=True)
+
+    def test_a_cancel_reaches_the_chats_a_run_has_taken(self):
+        self.leaving()
+        self.work(connect=self.during(('queued_changes', {'cancel': [1]})))
+        self.assertEqual(self.tg.flow, [])
+        self.assertEqual((self.lists()[0]['cancelled'], self.lists()[0]['left']), (2, 0))
+
+    def test_his_new_word_reaches_the_chats_a_run_has_taken(self):
+        self.leaving()
+        self.work(connect=self.during(('archive_chats', {'chats': [CLUB_ID], 'archive': True})))
+        self.assertEqual(self.tg.flow, [('archive', CLUB_ID), ('leave', SECRET_ID)])
+        got = self.lists()[0]
+        self.assertEqual((got['done'], got['replaced'], got['left']), (1, 1, 0))
+        self.payload('archive_chats', chats=[11, 12], archive=True, queue=True)
+        self.tg.flow.clear()
+        self.work(connect=self.during(('archive_chats', {'chats': [11], 'archive': False})))
+        self.assertEqual(self.tg.flow, [('archive', 12)])
+
+    def test_a_cancel_between_two_chats_stops_the_second(self):
+        self.leaving()
+        leave = self.tg.leave
+
+        async def and_cancel(*a, **k):
+            await leave(*a, **k)
+            await inbox.call_tool('queued_changes', {'cancel': [1]}, self.connect)
+        with mock.patch.object(self.tg, 'leave', and_cancel):
+            self.work()
+        self.assertEqual(len(self.tg.flow), 1)
+        self.assertEqual((self.lists()[0]['done'], self.lists()[0]['cancelled']), (1, 1))
+
+    def test_a_chat_he_decides_to_keep_is_not_left(self):
+        for tool, args in (('archive_chats', {'chats': [CLUB_ID], 'archive': True}), ('mute_chats', {'chats': [CLUB_ID], 'mute': True}),
+                           ('edit_folder', {'folder': 'Новая', 'create': True, 'add': [CLUB_ID]})):
+            self.leaving()
+            self.assertEqual(self.payload(tool, **args)['taken_out_of_queue'], 1, tool)
+            self.assertEqual(self.lists()[-1]['left'], 1, tool)
+        self.payload('archive_chats', chats=[11], archive=True, queue=True)
+        self.payload('mute_chats', chats=[11], mute=True)  # into the archive and muted go together
+        self.assertEqual(self.lists()[-1]['left'], 1)
+
+    def test_a_call_that_is_refused_takes_nothing_out(self):
+        self.payload('archive_chats', chats=[11, 12], archive=True, queue=True)
+        with mock.patch.object(inbox, 'MOVES_PER_HOUR', 0):
+            self.error('archive_chats', chats=[11], archive=True)
+        self.assertEqual(self.lists()[0]['left'], 2)
+
+    def test_a_pause_asked_for_while_looking_is_kept_too(self):
+        self.payload('archive_chats', chats=[11, 12], archive=True, queue=True)
+        with mock.patch.object(self.tg, 'peer_dialog', side_effect=FloodWaitError('FLOOD_WAIT_30')):
+            self.assertEqual(self.work()[0], inbox.OK)
+        self.assertEqual(self.lists()[0]['left'], 2)
+        self.assertEqual(self.work(connect=self.fail), (inbox.OK, ''))
+        self.assertIn('asked to wait', self.error('archive_chats', chats=[13], archive=True))
 
     def test_a_yes_runs_out(self):
         self.payload('archive_chats', chats=[11, 12], archive=True, queue=True)

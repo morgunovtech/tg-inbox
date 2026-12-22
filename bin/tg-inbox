@@ -98,6 +98,7 @@ from __future__ import annotations
 
 import asyncio
 import calendar
+import codecs
 import contextlib
 import copy
 import datetime as dt
@@ -113,10 +114,11 @@ import tempfile
 import time
 import traceback
 import unicodedata
+import urllib.parse
 import zoneinfo
 from pathlib import Path
 
-VERSION = '1.12.0'
+VERSION = '1.12.2'
 PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 
 DIALOG_SCAN = 500      # dialogs looked through per list
@@ -900,9 +902,36 @@ def media_kind(m) -> str | None:
     return kind.removeprefix('MessageMedia').lower() or 'media'
 
 
+_ESCAPES = re.compile(r'(?:%[0-9A-Fa-f]{2})+')
+# the stem, an escape cut in half at its end, the extension
+_CUT_ESCAPE = re.compile(r'(.*?)((?<=%[0-9A-Fa-f]{2})%|%[0-9A-Fa-f])?(\.[A-Za-z0-9]{1,8})?', re.DOTALL)
+
+
+def readable_name(name: str) -> str:
+    """A file name some clients send percent-encoded, as its author wrote it. Only a name whose escapes are
+    UTF-8 and spell a letter outside ASCII is decoded: «50%25.pdf» may be somebody's own. A letter cut in
+    half at the end becomes «…». A slash that was encoded never becomes a real one."""
+    stem, half, ext = _CUT_ESCAPE.fullmatch(name).groups()
+    out, at, cut, encoded = [], 0, bool(half), False
+    for run in _ESCAPES.finditer(stem):
+        decoder = codecs.getincrementaldecoder('utf-8')()
+        try:
+            text = decoder.decode(urllib.parse.unquote_to_bytes(run[0]), final=run.end() < len(stem))
+        except UnicodeDecodeError:
+            return name
+        cut, encoded = cut or bool(decoder.getstate()[0]), encoded or not text.isascii()
+        out += [stem[at:run.start()], text.replace('/', '\u2215').replace('\\', '\u2216')]
+        at = run.end()
+    if not encoded:
+        return name
+    return ''.join([*out, stem[at:], '…' if cut else '', ext or ''])
+
+
 def file_name(m) -> str | None:
+    """Everything that shows, checks or saves a file asks here, so what is masked and refused is what is shown."""
     a = _attributes(m).get('DocumentAttributeFilename')
-    return getattr(a, 'file_name', None) if a is not None else None
+    name = getattr(a, 'file_name', None) if a is not None else None
+    return readable_name(name) if name else name
 
 
 SPOKEN = ('voice', 'video message')

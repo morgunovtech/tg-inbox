@@ -1614,7 +1614,7 @@ class Ctx:
         self.emptied: set[int] = set()  # and the chats shown before that hold no message now
         self.saved: dict[int, int] = {}  # read_saved: {id: edit_stamp} of the messages shown whole
         self.transcribed = 0
-        self.unqueued = 0  # edit_folder: chats taken out of the queue before its request
+        self.unqueued = 0  # chats this call took out of the queue: said also when it fails after that
         self.tz = config.get('tz')  # the owner's time zone; None is this machine's
         self.scanned = 0  # dialogs Telegram handed over for this call's list
         self.keeps_scan = True  # a call that writes neither uses a kept look at every chat nor leaves one
@@ -2072,7 +2072,7 @@ async def change_chats(ctx: Ctx, tool: str, targets: list[tuple], needed, act, w
             raise Fail(REFUSED, f'{tool}: at most {per_hour} chats an hour, and {planned} are in the journal for the '
                                 f'last one: try later, or name at most {max(0, per_hour - planned)}')
     if ctx.queued is None and 'folder' not in intent:
-        unqueued = unqueue(tool, {t[1] for t in targets})  # what he says now goes before what he said earlier
+        unqueued = ctx.unqueued = unqueue(tool, {t[1] for t in targets})  # what he says now goes before what he said earlier
     if todo:
         audit({'tool': tool, 'phase': 'intent', 'chats': [t[1] for t in todo], **intent})
         if ctx.queued is not None:
@@ -2614,7 +2614,7 @@ async def put_into_queue(ctx: Ctx, tool: str, chats: list, needed, why_not, args
         if needed(d):
             todo.append(c)
     ctx.chats = list(chats)
-    unqueued = unqueue(tool, set(chats))
+    unqueued = ctx.unqueued = unqueue(tool, set(chats))
     out = {'queued': len(todo), **({'taken_out_of_queue': unqueued} if unqueued else {}),
            **({'unchanged': len(chats) - len(todo)} if len(todo) < len(chats) else {})}
     if not todo:

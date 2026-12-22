@@ -4561,6 +4561,19 @@ class Queue(Flow):
         self.tg.save_fails = 'DIALOG_FILTERS_TOO_MUCH'
         self.assertIn('taken out of the queue: 1', self.error('edit_folder', folder='Новая', add=[CLUB_ID], create=True))
 
+    def test_a_call_that_fails_after_it_changed_the_queue_says_so(self):
+        real = inbox.audit
+
+        def full(entry):
+            if entry.get('phase') in ('intent', 'queued'):
+                raise OSError('disk full')
+            real(entry)
+        for args in ({}, {'queue': True}):
+            self.payload('archive_chats', chats=[11], archive=True, queue=True)
+            with mock.patch.object(inbox, 'audit', full):
+                self.assertIn('taken out of the queue: 1', self.error('archive_chats', chats=[11], archive=True, **args))
+        self.assertEqual(self.tg.flow, [])
+
     def test_an_approval_that_ran_out_stops_a_run_too(self):
         self.leaving()
         later = time.time() + inbox.QUEUE_HOURS * 3600 + 60

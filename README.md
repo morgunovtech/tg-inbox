@@ -21,7 +21,7 @@ You ask: «What do I need to answer in Telegram?» Claude comes back with one nu
 - **Keeps promises in sight.** Yours that are overdue, and what others promised you, with a reminder in Saved Messages if you want one.
 - **Drafts replies from the chat itself.** It notices that you already answered this person in a shared group, already said hello today, or know two people with the same first name.
 - **Cuts the noise.** It goes through every chat, the archive and channels too, and suggests what to archive, mute, leave or put in a folder.
-- **Reads quietly.** Nothing is marked as read, so senders see no read receipt.
+- **Reads quietly.** Reading marks nothing as read, so senders see no read receipt. An approved reply or reaction does mark the chat as read at once, even when the text is scheduled for later.
 
 ## What stays under your control
 
@@ -31,7 +31,7 @@ You ask: «What do I need to answer in Telegram?» Claude comes back with one nu
 
 **What Claude reads goes to the model** behind your Claude Code, under your provider's terms: chat names, last messages and the text of the chats it opens. tg-inbox itself talks only to Telegram. Telegram's login codes are never shown. To keep a chat or a folder out, name it in the [config](docs/CONFIG.md#keys); archiving does not hide it.
 
-**What it can miss.** A triage covers the newest 500 chats and the last 14 days unless you ask for more days. An overdue promise of yours is found up to 60 days back only in a private chat where it is still the last message. The archive is looked at when you ask. Promises are recognised by common Russian and English phrases, so an unusual one can slip by. When a list is cut short, tg-inbox says so.
+**What it can miss.** A triage covers the newest 500 chats and the last 14 days unless you ask for more days. An overdue promise of yours is found up to 60 days back only in a private chat where it is still the last message. The archive is looked at when you ask. Promises are recognised by common Russian and English phrases, so an unusual one can slip by. When a list of chats is cut short, tg-inbox says so; a search returns up to 50 messages and does not say that there are more.
 
 More: [how the limits are enforced](docs/SAFETY.md), [the threat model and how to report a vulnerability](SECURITY.md).
 
@@ -75,7 +75,7 @@ mkdir -p ~/.config/tg-inbox
    ```json
    {"permissions": {"ask": ["mcp__tg-inbox__send_replies", "mcp__tg-inbox__fix_sent", "mcp__tg-inbox__mark_read", "mcp__tg-inbox__transcribe", "mcp__tg-inbox__edit_folder", "mcp__tg-inbox__archive_chats", "mcp__tg-inbox__mute_chats", "mcp__tg-inbox__leave_chats", "mcp__tg-inbox__rename_contacts", "mcp__tg-inbox__hide_stories", "mcp__tg-inbox__delete_saved"]}}
    ```
-5. Check the setup. It works offline and names what is missing, except the connection to Claude Code: for that, run `claude mcp list`.
+5. Check the setup. It works offline and names what is missing, except two things: the file modes of `telegram.env` (step 1) and the connection to Claude Code, which `claude mcp list` shows.
    ```bash
    bin/tg-inbox doctor
    ```
@@ -122,7 +122,7 @@ uv run --no-project --python 3.12 --with telethon==1.46.0 --with morgunov-botkit
 
 ## Removing it completely
 
-Go through the table above, starting with `logout`, then delete your local clone.
+If the schedule of `hide-stories` is on, run `bin/tg-inbox hide-stories off` first. Then go through the table above, starting with `logout`, and delete your local clone.
 
 ## License
 

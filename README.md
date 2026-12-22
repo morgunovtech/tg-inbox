@@ -25,7 +25,7 @@ You ask: «What do I need to answer in Telegram?» Claude comes back with one nu
 
 ## What stays under your control
 
-**You approve every change.** Claude shows the exact text or list of chats, then Claude Code asks again before the change. That second question comes from the rules in step 4 of the setup, so don't skip them: tg-inbox itself cannot tell your yes from Claude's own call. To rule out sending altogether, start in [read-only](docs/CONFIG.md#read-only) mode.
+**You approve every change.** Claude shows the exact text or list of chats, then Claude Code asks again before the change. That second question comes from the rules in step 4 of the setup, so don't skip them: tg-inbox itself cannot tell your yes from Claude's own call. To rule out sending altogether, start in [read-only](docs/CONFIG.md#read-only) mode. One exception, off until you turn it on: a [schedule that hides new stories](docs/CONFIG.md#hiding-stories-by-itself) without asking each time.
 
 **Some things it cannot do at all.** It cannot forward messages, upload files, delete a chat or change your account settings. Leaving a chat has no undo, so each one is named to you first.
 
@@ -114,6 +114,7 @@ uv run --no-project --python 3.12 --with telethon==1.46.0 --with morgunov-botkit
 | The eleven `permissions.ask` rules | `~/.claude/settings.json`, or `$CLAUDE_CONFIG_DIR/settings.json` when that is set | remove the eleven entries from the `permissions.ask` list, keeping the JSON valid (no trailing comma) |
 | The `permissions.allow` rule for `hide_stories`, if you added it | the same file | remove `mcp__tg-inbox__hide_stories` from the `permissions.allow` list |
 | The agent `tg-triage`, if you copied it | `~/.claude/agents/tg-triage.md` | delete the file |
+| The schedule of `hide-stories`, if you turned it on | `~/Library/LaunchAgents/tech.morgunov.tg-inbox-stories.plist`, the log `~/Library/Logs/tg-inbox-stories.log` | `bin/tg-inbox hide-stories off` — before `logout` and before deleting the clone —, then delete the log |
 | The API credentials | the file named by `credentials_file` in the config | read the path before deleting the config; delete the file unless another tool uses it |
 | Config | `$XDG_CONFIG_HOME/tg-inbox/` (default `~/.config/tg-inbox/`) | delete the folder |
 | Journal and session | `$XDG_STATE_HOME/tg-inbox/` (default `~/.local/state/tg-inbox/`), and `session_dir` if the config sets one | delete the folder; in a shared `session_dir`, only `telegram.session` |

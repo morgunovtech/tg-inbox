@@ -59,9 +59,9 @@ mkdir -p ~/.config/tg-inbox
    TG_API_HASH=…
    ```
    Close the file to other users: `chmod 600 ~/.config/tg-inbox/telegram.env`.
-2. Create `~/.config/tg-inbox/config.json`. Chats listed in `exclude` are not shown to Claude. List them by numeric id (Claude can look it up with `list_chats`): a chat listed by @username opens again if the name changes.
+2. Create `~/.config/tg-inbox/config.json`. To keep chats from Claude, put them in one Telegram folder and write its name in `exclude_folders`, exactly as in Telegram; with nothing to hide, leave the list empty:
    ```json
-   {"credentials_file": "~/.config/tg-inbox/telegram.env", "exclude": []}
+   {"credentials_file": "~/.config/tg-inbox/telegram.env", "exclude_folders": []}
    ```
 3. Sign in. You type your phone number, the login code and, if you have one, your two-step password:
    ```bash

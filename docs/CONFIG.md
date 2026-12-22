@@ -16,7 +16,7 @@ The config is `~/.config/tg-inbox/config.json`. The [setup](../README.md#setup) 
 
 | Key | What it does |
 |---|---|
-| `exclude` | chat ids or @usernames never to show. Prefer the id (`list_chats` shows it): a chat that changes its @username opens again |
+| `exclude` | chat ids or @usernames never to show. Prefer the id: a chat that changes its @username opens again. Claude can find the id with `overview_chats` and a `query`; the model then sees the chat's name, not its messages. To hide a chat before Claude is connected, use `exclude_folders` |
 | `exclude_folders` | names of your Telegram folders whose chats are never shown, such as `["Личное"]` — the chats named in the folder and the ones it takes by a rule (contacts, groups…). A name no folder has stops every call: a renamed folder must not open its chats without a word |
 | `timezone` | your IANA time zone, such as `"Asia/Tashkent"`: «today», «tomorrow», «already said hello today» and a birthday are counted by your day, not by the machine's |
 | `saved_messages` | `true` opens your Saved Messages to `read_saved`, `delete_saved` and `get_media`: [Saved Messages](#saved-messages). Default `false` |

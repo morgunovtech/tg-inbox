@@ -59,9 +59,9 @@ mkdir -p ~/.config/tg-inbox
    TG_API_HASH=…
    ```
    Закройте файл от других пользователей: `chmod 600 ~/.config/tg-inbox/telegram.env`.
-2. Создайте `~/.config/tg-inbox/config.json`. Чаты из `exclude` Claude не показываются. Указывайте числовой id (его можно узнать у Claude через `list_chats`): чат, записанный по @username, снова откроется, если имя сменится.
+2. Создайте `~/.config/tg-inbox/config.json`. Чтобы закрыть чаты от Claude, сложите их в одну папку Telegram и впишите её название в `exclude_folders` точно как в Telegram; если скрывать нечего, оставьте список пустым:
    ```json
-   {"credentials_file": "~/.config/tg-inbox/telegram.env", "exclude": []}
+   {"credentials_file": "~/.config/tg-inbox/telegram.env", "exclude_folders": []}
    ```
 3. Войдите в аккаунт. Вы сами вводите номер телефона, код входа и облачный пароль, если он есть:
    ```bash

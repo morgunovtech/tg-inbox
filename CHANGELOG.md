@@ -1,12 +1,14 @@
 # Changelog
 
-## 1.12.2 — 2026-12-22
+## 1.13.0 — 2026-12-22
 
-File names some apps send percent-encoded are readable. Nothing to do on update.
+File names some apps send percent-encoded are readable, and the size limit of a download is yours to set. Nothing to do on update.
 
 - A name that came as `%D0%9F%D0%BE…` is shown in its own letters in every tool that shows a file. Telegram may hand such a name over already cut in the middle of a letter: the broken end is shown as `…`.
 - Only escapes that spell letters outside ASCII are decoded, so a `%` somebody typed stays. An encoded slash is shown as a look-alike (`∕`), never as a real one; the path of a downloaded file does not use the name, as before.
 - Secrets are masked, and keys and certificates in Saved Messages refused, by the decoded name: `.pem` hidden behind escapes in such a name is no longer missed.
+- New config key `media_max_mb`: the largest file `get_media` downloads, 1 to 250 MB, 50 as before when the key is left out. The limit guards time, not memory: the file goes straight to disk, but until it is there other sessions that use the same login wait and give up after a minute.
+- A refusal names the size of the file to the byte, so that a copy of it can be looked for on the disk.
 
 ## 1.12.0 — 2026-12-21
 

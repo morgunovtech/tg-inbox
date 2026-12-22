@@ -521,7 +521,7 @@ class FakeTelegram:
         m = self.messages.get((peer, msg_id))
         return m, {11: ANNA, 93372553: FATHER}
 
-    async def download(self, message, path):
+    async def download(self, message, path, limit):
         assert self.media_mode, 'download outside media()'
         if self.download_fails:
             Path(path).write_bytes(b'%PDF')  # a partial file, then the error
@@ -2522,9 +2522,25 @@ class GetMedia(Base):
         self.tg.messages[(11, 104)] = Msg(104, 'резюме', media=pdf('CV Анна.pdf'))
         self.tg.messages[(11, 103)] = Msg(103, '', media=voice())
         self.tg.messages[(11, 102)] = Msg(102, 'просто текст')
-        self.tg.messages[(11, 101)] = Msg(101, '', media=pdf('big.pdf', size=inbox.MEDIA_MAX + 1))
+        self.tg.messages[(11, 101)] = Msg(101, '', media=pdf('big.pdf', size=50 * 2**20 + 1))
         self.tg.messages[(-1000000000500, 802)] = Msg(802, '', from_id=PeerUser(11), fwd=Fwd(PeerUser(93372553)),
                                                       media=pdf('token.pdf'))
+
+    def test_the_owner_sets_the_limit_in_the_config(self):
+        big = 50 * 2**20 + 1
+        said = self.error('get_media', chat=11, message_id=101)
+        self.assertIn(f'is {big} bytes, over the 50 MB limit', said)  # to the byte: a copy on the disk is looked for by it
+        self.assertIn('media_max_mb', said)
+        write_config({'account_id': ME, 'media_max_mb': 51})
+        self.assertEqual(self.payload('get_media', chat=11, message_id=101)['size'], big)
+        write_config({'account_id': ME, 'media_max_mb': 1})
+        self.tg.messages[(11, 101)].media = pdf('big.pdf', size=2**20)  # the limit itself passes
+        self.assertEqual(self.payload('get_media', chat=11, message_id=101)['size'], 2**20)
+        self.tg.messages[(11, 101)].media = pdf('big.pdf', size=2**20 + 1)
+        self.assertIn('over the 1 MB limit', self.error('get_media', chat=11, message_id=101))
+        write_config({'account_id': ME, 'media_max_mb': inbox.MEDIA_CEILING_MB})
+        self.tg.messages[(11, 101)].media = pdf('big.pdf', size=inbox.MEDIA_CEILING_MB * 2**20 + 1)
+        self.assertNotIn('media_max_mb', self.error('get_media', chat=11, message_id=101))  # nothing left to raise
 
     def test_a_document_lands_in_a_private_folder(self):
         p = self.payload('get_media', chat=11, message_id=104)
@@ -3761,6 +3777,7 @@ class Config(Base):
                          ({'account_id': '1000'}, 'account_id'), ({'account_id': True}, 'account_id'),
                          ({'read_only': 'yes'}, 'read_only'), ({'read_only': 1}, 'read_only'),
                          ({'saved_messages': 'yes'}, 'saved_messages'), ({'saved_messages': None}, 'saved_messages'),
+                         *(({'media_max_mb': v}, 'media_max_mb') for v in ('200', True, 0, -1, 1.5, None, inbox.MEDIA_CEILING_MB + 1)),
                          ({'timezone': 'Mars/Phobos'}, 'timezone'), ({'timezone': 5}, 'timezone'), ({'timezone': ''}, 'timezone'),
                          ({'exclude_folders': 'Работа'}, 'exclude_folders'), ({'exclude_folders': [3]}, 'exclude_folders'),
                          ({'exclude_folders': ['']}, 'exclude_folders'),
@@ -5184,12 +5201,12 @@ class Limits(Base):
     def test_a_download_of_unknown_size_is_stopped_at_the_limit(self):
         class Client:
             async def download_media(self, message, file, progress_callback):
-                progress_callback(inbox.MEDIA_MAX, None)  # a photo: Telegram names no size
-                progress_callback(inbox.MEDIA_MAX + 1, None)
+                progress_callback(2**20, None)  # a photo: Telegram names no size
+                progress_callback(2**20 + 1, None)
                 raise AssertionError('the download went on past the limit')
         with self.assertRaises(inbox.Fail) as stop:
-            asyncio.run(inbox.Telegram(Client()).download(object(), Path(self.tmp.name) / 'f'))
-        self.assertIn('MB limit', str(stop.exception))
+            asyncio.run(inbox.Telegram(Client()).download(object(), Path(self.tmp.name) / 'f', 2**20))
+        self.assertIn('1 MB limit', str(stop.exception))
 
 
 class ScheduledGuard(Guard):

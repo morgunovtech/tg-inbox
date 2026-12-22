@@ -4067,6 +4067,8 @@ class Overview(Flow):
         self.assertTrue(all('chats' not in f and f['folder'] for f in p['folders']))
         self.assertIn('wait 300 s', p['note'])
         self.assertTrue(self.call('overview_chats')['isError'])  # the overview has nothing to show without them
+        self.tg.scan_fails = type('FloodPremiumWaitError', (FloodWaitError,), {})('FLOOD_PREMIUM_WAIT_30')
+        self.assertTrue(self.payload('list_folders')['chats_unchecked'])  # the same pause under another name
 
     def test_a_chat_closed_after_the_look_is_gone_from_its_next_page(self):
         first = self.payload('overview_chats', own_activity=False)
@@ -4970,6 +4972,144 @@ class JournalTail(Base):
         self.assertEqual(inbox.sends_last_hour(), 2)  # the one sent, the one unknown; not the old one, not the intent
 
 
+class HideStoriesByItself(Flow):
+    """`tg-inbox hide-stories`: the same tool with no model in it, and launchd's schedule for it."""
+
+    def setUp(self):
+        super().setUp()
+        self.tg.story_list = [(ANNA, 2), (NEWS, 1)]
+        self.home = Path(self.tmp.name) / 'home'
+        bindir = Path(self.tmp.name) / 'uvbin'
+        bindir.mkdir()
+        (bindir / 'uv').write_text('#!/bin/sh\n')
+        (bindir / 'uv').chmod(0o755)
+        patcher = mock.patch.dict(os.environ, {'HOME': str(self.home), 'PATH': str(bindir)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def connect(self, work):
+        return await work(self.tg)
+
+    async def offline(self, _work):
+        raise inbox.Fail(inbox.ERROR, 'Telegram: ConnectionError in «Работа»')
+
+    def run_once(self, scheduled=False, connect=None):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = asyncio.run(inbox.hide_stories_now(scheduled, connect or self.connect))
+        return code, out.getvalue()
+
+    def test_everyone_shown_is_hidden_and_only_counts_are_printed(self):
+        code, out = self.run_once(scheduled=True)
+        self.assertEqual((code, self.tg.flow), (inbox.OK, [('hide', 11), ('hide', NEWS_ID)]))
+        self.assertIn('stories: hidden 2', out)
+        self.assertNotIn('Анна', out)
+        self.assertEqual([e['phase'] for e in self.journal()], ['intent', 'applied', 'done'])
+        self.assertEqual(self.journal()[-1]['by'], 'schedule')
+
+    def test_a_scheduled_look_that_found_nobody_leaves_no_trace(self):
+        self.tg.story_list = []
+        self.assertEqual(self.run_once(scheduled=True), (inbox.OK, ''))
+        self.assertFalse(inbox.audit_path().exists())
+        self.assertEqual(self.run_once(), (inbox.OK, 'stories: hidden 0\n'))  # typed by hand: said, and journaled
+        self.assertEqual([e['phase'] for e in self.journal()], ['start', 'done'])
+
+    def test_a_change_the_journal_cannot_hold_is_not_made(self):
+        with mock.patch.object(inbox, 'audit', side_effect=OSError('disk full')):
+            self.assertIn('internal error (OSError)', self.run_once(scheduled=True)[1])
+        self.assertEqual(self.tg.flow, [])
+
+    def test_launchd_hears_of_a_failure_only_when_it_lasts(self):
+        codes = [self.run_once(scheduled=True, connect=self.offline)[0] for _ in range(inbox.STORIES_PATIENCE)]
+        self.assertEqual(codes, [inbox.OK] * (inbox.STORIES_PATIENCE - 1) + [inbox.ERROR])
+        self.assertNotIn('Работа', self.run_once(scheduled=True, connect=self.offline)[1])  # the log holds no names
+        self.assertEqual(self.run_once(scheduled=True)[0], inbox.OK)
+        self.assertEqual(self.run_once(scheduled=True, connect=self.offline)[0], inbox.OK)  # counted from one again
+        self.assertEqual(self.run_once(connect=self.offline)[0], inbox.ERROR)  # by hand it is said at once
+
+    def test_a_wait_telegram_asks_for_counts_as_a_failure(self):
+        self.tg.flow_fails = {11: FloodWaitError('FLOOD_WAIT_30')}
+        code, out = self.run_once()
+        self.assertEqual((code, 'stopped by' in out), (inbox.ERROR, True))
+
+    def test_read_only_hides_nobody(self):
+        with mock.patch.dict(os.environ, {'TG_INBOX_READ_ONLY': '1'}):
+            code, out = self.run_once()
+        self.assertEqual((code, self.tg.flow), (inbox.ERROR, []))
+        self.assertIn('read-only', out)
+
+    def schedule(self, run, codes=(), platform='darwin'):
+        """(exit code or the refusal, launchctl's calls, what was printed)"""
+        calls, codes, out = [], list(codes), io.StringIO()
+
+        def launchctl(*args):
+            calls.append(args[0])
+            return SimpleNamespace(returncode=codes.pop(0) if codes else 0)
+        with mock.patch.object(inbox, 'launchctl', launchctl), mock.patch.object(inbox.sys, 'platform', platform), \
+                mock.patch.object(inbox.time, 'sleep'), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                result = run()
+            except inbox.Fail as f:
+                result = str(f)
+        return result, calls, out.getvalue()
+
+    def test_on_runs_once_then_schedules_and_off_takes_it_away(self):
+        result, calls, out = self.schedule(lambda: inbox.stories_on(self.connect), codes=[3, 5])  # the first bootstrap refused
+        self.assertEqual((result, calls), (inbox.OK, ['bootout', 'bootstrap', 'bootstrap']))
+        self.assertIn('hidden 2', out)
+        doc = inbox.plistlib.loads(inbox.stories_plist().read_bytes())
+        self.assertTrue(inbox.stories_plist().is_relative_to(self.home))
+        self.assertEqual(doc['ProgramArguments'][1:], ['hide-stories', '--scheduled'])
+        self.assertTrue(Path(doc['ProgramArguments'][0]).samefile(inbox.__file__))
+        self.assertEqual((doc['StartInterval'], doc['RunAtLoad']), (inbox.STORIES_EVERY, True))
+        self.assertTrue(doc['EnvironmentVariables']['PATH'].startswith(str(Path(self.tmp.name) / 'uvbin')))
+        self.assertEqual(doc['EnvironmentVariables']['XDG_STATE_HOME'], os.environ['XDG_STATE_HOME'])
+        result, calls, out = self.schedule(inbox.stories_off, codes=[0, 113])
+        self.assertEqual((result, calls, inbox.stories_plist().exists()), (inbox.OK, ['bootout', 'print'], False))
+        self.assertIn('stays hidden', out)
+        self.assertIn('no schedule', self.schedule(inbox.stories_off, codes=[3, 113])[2])
+
+    def test_the_run_before_the_schedule_sees_what_launchd_will_give_it(self):
+        seen = {}
+
+        async def look(work):
+            seen.update(os.environ)
+            return await work(self.tg)
+        with mock.patch.dict(os.environ, {'TG_API_ID': '12345', 'TG_API_HASH': FAKE_HASH}):
+            self.assertEqual(self.schedule(lambda: inbox.stories_on(look))[0], inbox.OK)
+            self.assertEqual(os.environ['TG_API_ID'], '12345')  # given back
+        self.assertNotIn('TG_API_ID', seen)  # keys of the terminal alone would fail every scheduled run
+        self.assertEqual((seen['HOME'], seen['XDG_CONFIG_HOME']), (str(self.home), os.environ['XDG_CONFIG_HOME']))
+        self.assertNotIn(FAKE_HASH.encode(), inbox.stories_plist().read_bytes())
+        with mock.patch.dict(os.environ, {'TG_INBOX_READ_ONLY': '1'}):
+            self.assertIn('read-only', self.schedule(lambda: inbox.stories_on(self.connect))[0])
+        inbox.config_path().write_text('{')
+        self.assertNotIn('read-only', self.schedule(lambda: inbox.stories_on(self.connect))[0])
+
+    def test_no_schedule_is_left_when_it_could_not_work(self):
+        result, calls, _ = self.schedule(lambda: inbox.stories_on(self.offline))
+        self.assertIn('no schedule was set', result)
+        self.assertEqual((calls, inbox.stories_plist().exists()), ([], False))
+        result, _, _ = self.schedule(lambda: inbox.stories_on(self.connect), codes=[5] * 21)
+        self.assertIn('nothing is scheduled', result)
+        self.assertFalse(inbox.stories_plist().exists())
+        for run in (lambda: inbox.stories_on(self.connect), inbox.stories_off):
+            self.assertIn('only macOS has', self.schedule(run, platform='linux')[0])
+        with mock.patch.dict(os.environ, {'PATH': self.tmp.name}):
+            self.assertIn('uv is not on PATH', self.schedule(lambda: inbox.stories_on(self.connect))[0])
+
+    def test_the_command_line_takes_these_words_only(self):
+        with mock.patch.object(inbox, 'stories_on', return_value=0) as on, \
+                mock.patch.object(inbox, 'stories_off', return_value=0) as off, \
+                mock.patch.object(inbox, 'hide_stories_now', new=mock.AsyncMock(return_value=0)) as now, \
+                contextlib.redirect_stderr(io.StringIO()):
+            for argv in ([], ['--scheduled'], ['on'], ['off']):
+                self.assertEqual(inbox.main(['hide-stories', *argv]), 0)
+            self.assertEqual(inbox.main(['hide-stories', 'everyone']), 2)
+        self.assertEqual((on.call_count, off.call_count), (1, 1))
+        self.assertEqual([c.kwargs for c in now.call_args_list], [{'scheduled': False}, {'scheduled': True}])
+
+
 FAKE_HASH = 'ab' * 16  # the shape of an API hash, not one
 
 
@@ -4983,7 +5123,7 @@ class Doctor(Base):
         (bindir / 'uv').write_text('#!/bin/sh\n')
         (bindir / 'uv').chmod(0o755)
         env = {'CLAUDE_CONFIG_DIR': str(self.claude), 'TMPDIR': self.tmp.name, 'PATH': str(bindir),
-               'TG_API_ID': '', 'TG_API_HASH': '', 'TG_INBOX_READ_ONLY': ''}
+               'TG_API_ID': '', 'TG_API_HASH': '', 'TG_INBOX_READ_ONLY': '', 'HOME': self.tmp.name}
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -5031,6 +5171,34 @@ class Doctor(Base):
         for secret in ('12345', FAKE_HASH, FAKE_HASH[:8], 'anna', 'Работа', str(ME)):
             self.assertNotIn(secret, out)
         self.assertFalse(inbox.audit_path().exists())  # doctor is not a call: no journal line
+
+    def test_the_schedule_of_hide_stories_is_named_and_launchd_is_asked_whether_it_runs(self):
+        said = SimpleNamespace(returncode=0, stdout='\tlast exit code = (never exited)\n')
+        with mock.patch.object(inbox, 'launchctl', side_effect=lambda *_: said) as launchctl:
+            self.assertNotIn('hide-stories', self.run_doctor()[1])
+            launchctl.assert_not_called()  # no schedule, no question
+            inbox.stories_plist().parent.mkdir(parents=True)
+            inbox.stories_plist().write_bytes(b'broken')
+            self.assertIn('cannot be read', self.run_doctor()[1])
+
+            def runs(program):
+                inbox.stories_plist().write_bytes(inbox.plistlib.dumps({'ProgramArguments': [str(program)]}))
+            runs(Path(self.tmp.name) / 'moved' / 'tg-inbox')
+            self.assertIn('which is not there', self.run_doctor()[1])
+            runs(inbox.__file__)
+            for text in ('\tlast exit code = (never exited)\n', '\tlast exit code = 0\n'):
+                said.stdout = text
+                self.assertIn('hidden every 10 minutes by launchd', self.run_doctor()[1])
+            said.stdout = '\tlast exit code = 127\n'  # uv is gone: the script never started, so nothing counted it
+            self.assertIn('ended with code 127', self.run_doctor()[1])
+            said.returncode = 113
+            self.assertIn('launchd does not have it', self.run_doctor()[1])
+            inbox.stories_failures().parent.mkdir(parents=True, exist_ok=True)
+            inbox.stories_failures().write_text(str(inbox.STORIES_PATIENCE))
+            self.assertIn('its last 6 runs failed', self.run_doctor()[1])
+        with mock.patch.object(inbox, 'launchctl', side_effect=FileNotFoundError):  # not a Mac
+            inbox.stories_failures().unlink()
+            self.assertIn('launchd cannot be asked', self.run_doctor()[1])
 
     def test_each_missing_rule_is_named(self):
         self.set_up()
@@ -5522,6 +5690,17 @@ class RealTelethon(unittest.TestCase):
 
     def test_stories_are_read_page_by_page_and_hidden_with_telethons_classes(self):
         from telethon import types
+        from telethon.errors import (
+            AuthKeyUnregisteredError,
+            ChannelPrivateError,
+            FloodPremiumWaitError,
+            FloodWaitError,
+            RpcCallFailError,
+            SessionExpiredError,
+            UserDeactivatedBanError,
+            UserIdInvalidError,
+            UserpicPrivacyRequiredError,
+        )
         account, sent = self.flow_account()
         with self.assertRaises(inbox.Fail):
             asyncio.run(account.hide_stories(types.InputPeerUser(11, 1), True))  # not while reading
@@ -5561,6 +5740,25 @@ class RealTelethon(unittest.TestCase):
         self.assertEqual(client.asked, [(None, None, None), (True, None, 's1')])
         self.assertEqual(([f[1] for f in found], cut), ([11, 12, 13], False))
         self.assertEqual((found[0][0].access_hash, found[0][3], found[2][0]), (7, 1, None))
+        class Refusing(Client):
+            error = None
+
+            async def get_input_entity(self, peer):
+                raise self.error
+
+        three = [author(11, access_hash=7), author(12, min=True, access_hash=1), author(13, access_hash=8)]
+        for error in (ChannelPrivateError(None), UserIdInvalidError(None), RpcCallFailError(None),
+                      UserpicPrivacyRequiredError(None)):  # of one author: the others stay
+            client = Refusing(page('s', None, three))
+            client.error = error
+            found, _cut = asyncio.run(inbox.Telegram(client).stories(False))
+            self.assertEqual([(f[1], f[0] is None) for f in found], [(11, False), (12, True), (13, False)])
+        for error in (FloodWaitError(None, 60), FloodPremiumWaitError(None, 60), AuthKeyUnregisteredError(None),
+                      SessionExpiredError(None), UserDeactivatedBanError(None), ConnectionError('lost')):
+            client = Refusing(page('s', None, three))
+            client.error = error
+            with self.assertRaises(type(error)):  # of the whole session: no further request
+                asyncio.run(inbox.Telegram(client).stories(False))
         client = Client(page('s', True, [author(11, access_hash=7)]))  # a list that never ends
         self.assertTrue(asyncio.run(inbox.Telegram(client).stories(True))[1])
         self.assertEqual((len(client.asked), client.asked[0]), (inbox.STORY_PAGES, (None, True, None)))

@@ -133,7 +133,17 @@ An order that loses nothing: one page (`read_saved`), a numbered list of what go
 
 ### Hiding stories by itself
 
-Telegram has no documented setting that hides the stories of everyone who will ever post, so a clean chat list takes a call now and then: `hide_stories` with `hide=true` and no `chats` hides whoever is shown at that moment. A scheduled Claude Code session can make it with nobody at the keyboard, if you allow exactly that:
+Telegram has no documented setting that hides the stories of everyone who will ever post, so a clean chat list takes a look now and then. On a Mac, one command sets it up:
+
+```bash
+bin/tg-inbox hide-stories on
+```
+
+It hides everyone shown now and, if that worked, has macOS do the same every 10 minutes while the Mac is awake: no Claude session, no model, no question. An author who posts for the first time is in the row until the next run, at most those 10 minutes; once hidden, they stay hidden. The runs go through the same guard, limits and journal as the tool, and closed chats are left alone. A run that found nobody leaves no journal line; what the others did is in `~/Library/Logs/tg-inbox-stories.log`, in counts. `bin/tg-inbox doctor` says whether the schedule is on and whether its runs fail.
+
+`bin/tg-inbox hide-stories off` stops it, and whoever is hidden stays hidden. `bin/tg-inbox hide-stories` alone hides once. On another system let cron or a systemd timer run `bin/tg-inbox hide-stories --scheduled`. The schedule runs this checkout: after moving it, turn it on again. It does not see your terminal's variables, so the API credentials have to be in the file `credentials_file` names.
+
+Without the schedule, a Claude Code session can do it — `hide_stories` with `hide=true` and no `chats` — with nobody at the keyboard, if you allow exactly that:
 
 - leave `mcp__tg-inbox__hide_stories` out of `permissions.ask`, or the session stops at the question. `bin/tg-inbox doctor` warns that the rule is missing and does not count it as a failure; a missing rule of any other tool is one;
 - let that session run it. No `ask` rule is not a permission: in the default mode Claude Code asks before any MCP tool that is not allowed, and a headless run (`claude -p`) refuses it. For a run you start yourself, `--allowedTools mcp__tg-inbox__hide_stories` allows it there and nowhere else; `mcp__tg-inbox__hide_stories` in `permissions.allow` allows it in every session;
@@ -143,7 +153,7 @@ With the `ask` rule gone, other sessions may run the call with no question too �
 
 ### Read-only
 
-`"read_only": true` in the config, or `TG_INBOX_READ_ONLY=1` in the server's environment, takes the eleven tools that write away: they are not listed and a call to one is refused, so nothing in Telegram can change — no message, no reaction, no read mark, no «listened» on a voice message, no chat archived, muted or left, no folder changed, no contact renamed, no stories hidden, no saved message deleted. Claude reads, triages, drafts and proposes; you send and tidy in Telegram yourself. Use it with an MCP client that does not ask before a tool call, or for the first days with a new setup.
+`"read_only": true` in the config, or `TG_INBOX_READ_ONLY=1` in the server's environment, takes the eleven tools that write away: they are not listed and a call to one is refused, so nothing in Telegram can change — no message, no reaction, no read mark, no «listened» on a voice message, no chat archived, muted or left, no folder changed, no contact renamed, no stories hidden, no saved message deleted. Claude reads, triages, drafts and proposes; you send and tidy in Telegram yourself. Use it with an MCP client that does not ask before a tool call, or for the first days with a new setup. The variable closes only the server it is given to: a schedule set by `hide-stories on` goes on — `read_only` in the config stops it, and so does `hide-stories off`.
 
 ```bash
 claude mcp remove --scope user tg-inbox
@@ -176,6 +186,7 @@ No test touches the network.
 | The eleven `permissions.ask` rules | `~/.claude/settings.json`, or `$CLAUDE_CONFIG_DIR/settings.json` when that is set | remove the eleven entries from the `permissions.ask` list, keeping the JSON valid (no trailing comma) |
 | The `permissions.allow` rule for `hide_stories`, if you added it | the same file | remove `mcp__tg-inbox__hide_stories` from the `permissions.allow` list |
 | The agent `tg-triage`, if you copied it | `~/.claude/agents/tg-triage.md` | delete the file |
+| The schedule of `hide-stories`, if you turned it on | `~/Library/LaunchAgents/tech.morgunov.tg-inbox-stories.plist`, the log `~/Library/Logs/tg-inbox-stories.log` | `bin/tg-inbox hide-stories off` — before `logout` and before deleting the clone —, then delete the log |
 | The API credentials | the file named by `credentials_file` in the config | read the path before deleting the config; delete the file unless another tool uses it |
 | Config | `$XDG_CONFIG_HOME/tg-inbox/` (default `~/.config/tg-inbox/`) | delete the folder |
 | Journal and session | `$XDG_STATE_HOME/tg-inbox/` (default `~/.local/state/tg-inbox/`), and `session_dir` if the config sets one | delete the folder; in a shared `session_dir`, only `telegram.session` |

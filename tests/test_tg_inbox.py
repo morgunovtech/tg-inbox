@@ -3989,6 +3989,8 @@ class Overview(Flow):
         self.assertTrue(all('chats' not in f and f['folder'] for f in p['folders']))
         self.assertIn('wait 300 s', p['note'])
         self.assertTrue(self.call('overview_chats')['isError'])  # the overview has nothing to show without them
+        self.tg.scan_fails = type('FloodPremiumWaitError', (FloodWaitError,), {})('FLOOD_PREMIUM_WAIT_30')
+        self.assertTrue(self.payload('list_folders')['chats_unchecked'])  # the same pause under another name
 
     def test_a_chat_closed_after_the_look_is_gone_from_its_next_page(self):
         first = self.payload('overview_chats', own_activity=False)
@@ -5450,7 +5452,10 @@ class RealTelethon(unittest.TestCase):
             FloodPremiumWaitError,
             FloodWaitError,
             RpcCallFailError,
+            SessionExpiredError,
+            UserDeactivatedBanError,
             UserIdInvalidError,
+            UserpicPrivacyRequiredError,
         )
         account, sent = self.flow_account()
         with self.assertRaises(inbox.Fail):
@@ -5498,13 +5503,14 @@ class RealTelethon(unittest.TestCase):
                 raise self.error
 
         three = [author(11, access_hash=7), author(12, min=True, access_hash=1), author(13, access_hash=8)]
-        for error in (ChannelPrivateError(None), UserIdInvalidError(None), RpcCallFailError(None)):  # of one author: the others stay
+        for error in (ChannelPrivateError(None), UserIdInvalidError(None), RpcCallFailError(None),
+                      UserpicPrivacyRequiredError(None)):  # of one author: the others stay
             client = Refusing(page('s', None, three))
             client.error = error
             found, _cut = asyncio.run(inbox.Telegram(client).stories(False))
             self.assertEqual([(f[1], f[0] is None) for f in found], [(11, False), (12, True), (13, False)])
         for error in (FloodWaitError(None, 60), FloodPremiumWaitError(None, 60), AuthKeyUnregisteredError(None),
-                      ConnectionError('lost')):
+                      SessionExpiredError(None), UserDeactivatedBanError(None), ConnectionError('lost')):
             client = Refusing(page('s', None, three))
             client.error = error
             with self.assertRaises(type(error)):  # of the whole session: no further request

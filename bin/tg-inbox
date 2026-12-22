@@ -384,14 +384,24 @@ def session_lock():
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+# Telegram asks the whole account to wait; the second kind — only accounts without Premium.
+FLOOD_WAITS = ('FloodWaitError', 'FloodPremiumWaitError')
+
+
+def session_is_dead(e: BaseException) -> bool:
+    """Any 401 of Telegram's — revoked, expired, a banned account —, or a key used from two places. Not
+    every 406 (AuthKeyError): some of those are about one chat."""
+    return any(c.__name__ in ('UnauthorizedError', 'AuthKeyDuplicatedError') for c in type(e).__mro__)
+
+
 def telegram_error(e: BaseException) -> Fail:
     """Telethon's and SQLite's errors as one line; the rest goes up as a bug."""
     name = type(e).__name__
     if isinstance(e, sqlite3.OperationalError):
         return Fail(ERROR, 'the session is in use by another process: try again')
-    if name in ('FloodWaitError', 'FloodPremiumWaitError'):
+    if name in FLOOD_WAITS:
         return Fail(ERROR, f'Telegram asks to wait {getattr(e, "seconds", "?")} s before the next request')
-    if name in ('AuthKeyUnregisteredError', 'SessionRevokedError', 'UserDeactivatedError', 'AuthKeyDuplicatedError'):
+    if session_is_dead(e):
         return Fail(SETUP, f'the session is no longer valid ({name}): the owner runs `tg-inbox login` in a terminal')
     if type(e).__module__.startswith('telethon') or isinstance(e, (ConnectionError, asyncio.TimeoutError)):
         # the class and Telegram's own code, never the error's text: it may quote what was asked
@@ -1791,7 +1801,7 @@ async def fill_own_activity(ctx: Ctx, page: list[tuple]) -> int:
             left, unchecked = 0, unchecked + 1
             continue
         except Exception as e:
-            if type(e).__name__ == 'FloodWaitError':
+            if type(e).__name__ in FLOOD_WAITS:
                 left = 0  # Telegram asks to wait: the rest of the page stays unchecked
             elif stops_the_call(e):
                 raise
@@ -3350,15 +3360,10 @@ async def resolve_user(ctx: Ctx, chat):
         raise
 
 
-# Errors that concern the session or the connection, not one message.
-SESSION_WIDE = frozenset({'FloodWaitError', 'FloodPremiumWaitError', 'AuthKeyUnregisteredError',
-                          'SessionRevokedError', 'UserDeactivatedError', 'AuthKeyDuplicatedError'})
-
-
 def stops_the_call(e: Exception) -> bool:
     """A wait, a lost connection, a dead session or a bug stops the whole call; Telegram's
     refusal of one chat or message concerns that one only."""
-    return type(e).__name__ in SESSION_WIDE or not hasattr(e, 'message') or isinstance(
+    return type(e).__name__ in FLOOD_WAITS or session_is_dead(e) or not hasattr(e, 'message') or isinstance(
         e, (ConnectionError, asyncio.TimeoutError))
 
 
@@ -3490,7 +3495,7 @@ async def t_list_folders(ctx: Ctx) -> dict:
     try:
         dialogs, filters, cut = await every_dialog(ctx, live=True)
     except Exception as e:
-        if type(e).__name__ != 'FloodWaitError':
+        if type(e).__name__ not in FLOOD_WAITS:
             raise
         # Telegram asks for a pause in the middle of the long lists: the folders themselves are
         # one small request, and their ids and names are what edit_folder and mute_chats take

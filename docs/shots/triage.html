@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>tg-inbox — the triage answer (mock)</title>
+<!--
+  A mock of a triage in Claude Code, for docs/images/triage.png (English) and
+  docs/images/triage.ru.png (the page opened with #ru). Every person, chat and
+  message is made up. The groups and their order are those of
+  agents/tg-triage.md; keep them in step. Re-render: sh docs/shots/render.sh
+-->
+<style>
+  @font-face { font-family: "IBM Plex Sans"; font-weight: 400; src: url("fonts/plex-sans-latin-400.woff2") format("woff2"); }
+  @font-face { font-family: "IBM Plex Sans"; font-weight: 600; src: url("fonts/plex-sans-latin-600.woff2") format("woff2"); }
+  @font-face { font-family: "IBM Plex Sans"; font-weight: 400; src: url("fonts/plex-sans-cyr-400.woff2") format("woff2"); unicode-range: U+0400-04FF; }
+  @font-face { font-family: "IBM Plex Sans"; font-weight: 600; src: url("fonts/plex-sans-cyr-600.woff2") format("woff2"); unicode-range: U+0400-04FF; }
+  :root {
+    --bg: #edeae5; --paper: #fbf9f6; --fg: #14110d; --muted: #5a554c;
+    --line: #dcd8d0; --orange: #d9531e; --orange-text: #b03e10;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    width: 960px; height: 836px; overflow: hidden; background: var(--bg); padding: 28px;
+    font: 17px/1.42 "IBM Plex Sans", sans-serif; color: var(--fg); -webkit-font-smoothing: antialiased;
+  }
+  html[lang="en"] .ru, html[lang="ru"] .en { display: none; }
+  .win { height: 100%; background: var(--paper); border: 1px solid #c9c5bd; border-radius: 16px; display: flex; flex-direction: column; overflow: hidden; }
+  .top { display: flex; align-items: center; gap: 12px; padding: 13px 24px; border-bottom: 1px solid var(--line); font-weight: 600; }
+  .top .mock { margin-left: auto; font-weight: 400; font-size: 15px; color: var(--orange-text); border: 1px solid currentColor; border-radius: 20px; padding: 2px 12px; }
+  .body { padding: 20px 28px 0; flex: 1; }
+  .me { margin: 0 0 16px auto; width: fit-content; background: #e6e1d8; border-radius: 14px 14px 4px 14px; padding: 9px 16px; }
+  h2 { font-size: 15px; line-height: 1.3; margin: 15px 0 5px; color: var(--orange-text); font-weight: 600; }
+  .i { display: grid; grid-template-columns: 30px 1fr; margin: 0; }
+  .n { font-weight: 600; color: var(--muted); }
+  .d { display: block; margin: 5px 0 0; padding: 4px 12px; border-left: 3px solid var(--orange); background: #f3eee6; border-radius: 0 6px 6px 0; }
+  .end { margin: 15px 0 16px; padding-top: 11px; border-top: 1px solid var(--line); color: var(--muted); font-size: 16px; }
+  .ask { border: 1.5px solid var(--orange); border-radius: 12px; padding: 12px 18px; display: flex; align-items: center; gap: 14px; background: #fff; }
+  .ask div { flex: 1; }
+  .ask small { display: block; font-size: 15px; color: var(--muted); }
+  .btn { border-radius: 8px; padding: 6px 18px; font-weight: 600; border: 1px solid #c9c5bd; }
+  .btn.y { background: var(--orange-text); border-color: var(--orange-text); color: #fff; }
+</style>
+<script>if (location.hash === '#ru') document.documentElement.lang = 'ru';</script>
+</head>
+<body>
+<div class="win en">
+  <div class="top">Claude Code · tg-inbox <span class="mock">Example: people and messages are made up</span></div>
+  <div class="body">
+    <div class="me">What do I need to answer in Telegram?</div>
+    <h2>Needs your decision</h2>
+    <div class="i"><span class="n">1</span><span><b>Nora Feld</b> asks whether the launch is on Thursday or on Monday. Waiting since yesterday, 18:40.</span></div>
+    <h2>Needs a reply</h2>
+    <div class="i"><span class="n">2</span><span><b>Oskar Lind</b> sent the new slides and asks if they arrived.<span class="d">Hi Oskar, got them, thank you!</span></span></div>
+    <div class="i" style="margin-top:9px"><span class="n">3</span><span><b>Tess Moreau</b> asks about the press text. You already answered in the group “Launch team”. Mark as read?</span></div>
+    <h2>Your commitments</h2>
+    <div class="i"><span class="n">4</span><span><b>Iris Holt</b>: on Monday you wrote “I’ll send the numbers tomorrow”. Overdue since yesterday. Are they ready?</span></div>
+    <h2>Waiting on them</h2>
+    <div class="i"><span class="n">5</span><span><b>Jonas Weber</b> promised the contract by Friday. Remind you on Monday at 10:00?</span></div>
+    <h2>Probably noise</h2>
+    <div class="i"><span class="n">6</span><span>3 chats: two ended with “thanks”, one is a sales pitch from a stranger.</span></div>
+    <div class="end">I looked at the main list, not at the archive. Nothing has been sent.</div>
+    <div class="me">2 yes, 3 yes, 5 yes</div>
+    <div class="ask"><div><b>Send the reply to Oskar and set the reminder?</b><small>Claude Code asks before every change</small></div><span class="btn y">Yes</span><span class="btn">No</span></div>
+  </div>
+</div>
+<div class="win ru">
+  <div class="top">Claude Code · tg-inbox <span class="mock">Пример: люди и сообщения выдуманы</span></div>
+  <div class="body">
+    <div class="me">Кому мне нужно ответить в Telegram?</div>
+    <h2>Нужно ваше решение</h2>
+    <div class="i"><span class="n">1</span><span><b>Нора Фельд</b> спрашивает, запуск в четверг или в понедельник. Ждёт со вчерашнего дня, с 18:40.</span></div>
+    <h2>Нужно ответить</h2>
+    <div class="i"><span class="n">2</span><span><b>Оскар Линд</b> прислал новые слайды и спрашивает, дошли ли они.<span class="d">Оскар, привет! Дошли, спасибо!</span></span></div>
+    <div class="i" style="margin-top:9px"><span class="n">3</span><span><b>Тесс Моро</b> спрашивает про текст для прессы. Вы уже ответили в группе «Запуск». Отметить прочитанным?</span></div>
+    <h2>Вы обещали</h2>
+    <div class="i"><span class="n">4</span><span><b>Ирис Хольт</b>: в понедельник вы написали «завтра пришлю цифры». Просрочено со вчерашнего дня. Цифры готовы?</span></div>
+    <h2>Ждёте от других</h2>
+    <div class="i"><span class="n">5</span><span><b>Йонас Вебер</b> обещал договор к пятнице. Напомнить вам в понедельник в 10:00?</span></div>
+    <h2>Скорее всего, шум</h2>
+    <div class="i"><span class="n">6</span><span>3 чата: два закончились на «спасибо», в третьем незнакомый человек что-то продаёт.</span></div>
+    <div class="end">Посмотрел основной список, архив не смотрел. Ничего не отправлено.</div>
+    <div class="me">2 да, 3 да, 5 да</div>
+    <div class="ask"><div><b>Отправить ответ Оскару и поставить напоминание?</b><small>Claude Code спрашивает перед каждым изменением</small></div><span class="btn y">Да</span><span class="btn">Нет</span></div>
+  </div>
+</div>
+</body>
+</html>

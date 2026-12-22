@@ -280,6 +280,7 @@ class FakeTelegram:
         self.group_top_calls, self.slow = 0, 0
         self.default_mutes, self.defaults_fail = {'person': 0, 'group': 0, 'channel': 0}, False
         self.own, self.own_calls, self.flow, self.flow_fails, self.leavable = {}, [], [], {}, None
+        self.moves = []  # how many chats each archive request held
         self.scans = []  # every look at a dialog list: (limit, archived, wait)
         self.own_slow, self.scan_fails = 0, None
         self.renamable, self.renamed, self.rename_fails, self.rename_answers = None, [], {}, {}
@@ -402,11 +403,19 @@ class FakeTelegram:
             raise RPCError('CHAT_ADMIN_REQUIRED') if got is True else got
         self.flow.append((kind, peer))
 
-    async def move(self, peer, archive):
+    async def move(self, peers, archive):
         assert self.writes, 'archive change outside writing()'
-        self._flow('archive' if archive else 'unarchive', peer)
-        d = self._dialog(peer)
-        d.archived, d.dialog.folder_id = archive, 1 if archive else 0
+        self.moves.append(len(peers))
+        before = len(self.flow)
+        try:
+            for peer in peers:
+                self._flow('archive' if archive else 'unarchive', peer)
+        except Exception:
+            del self.flow[before:]  # one request: all of them or none
+            raise
+        for peer in peers:
+            d = self._dialog(peer)
+            d.archived, d.dialog.folder_id = archive, 1 if archive else 0
 
     async def mute(self, peer, settings, until):
         assert self.writes, 'mute outside writing()'
@@ -3044,10 +3053,10 @@ class Protocol(Base):
                   'leave_chats', 'rename_contacts', 'hide_stories', 'delete_saved'}
         self.assertEqual(set(tools), writes | {'list_chats', 'overview_chats', 'waiting_for_reply', 'read_chat',
                                                'search_messages', 'lookup_person', 'get_media', 'list_folders',
-                                               'read_chats', 'list_stories', 'read_saved'})
+                                               'read_chats', 'list_stories', 'read_saved', 'queued_changes'})
         self.assertEqual({n for n, t in inbox.TOOLS.items() if t['writes']}, writes)  # Telegram writes: behind permissions.ask
         not_read_only = {n for n, t in tools.items() if not t['annotations']['readOnlyHint']}
-        self.assertEqual(not_read_only, writes | {'get_media'})  # + local files
+        self.assertEqual(not_read_only, writes | {'get_media', 'queued_changes'})  # + local files
 
     def test_call_notification_and_errors(self):
         r = self.rpc({'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call',
@@ -3855,6 +3864,26 @@ class Flow(Base):
         return [e for e in self.journal() if e['tool'] == tool and e['phase'] in ('intent', 'applied')]
 
 
+class CompactOverview(Flow):
+    def test_a_line_says_only_what_sets_a_chat_apart(self):
+        self.tg.own = {SECRET_ID: None}
+        p = self.payload('overview_chats', compact=True, kinds=['supergroup'], limit=300)
+        line = next(c for c in p['chats'] if c['chat'] == SECRET_ID)
+        self.assertEqual({k: line[k] for k in ('private', 'never_wrote')}, {'private': True, 'never_wrote': True})
+        self.assertRegex(line['last'], r'^\d{4}-\d\d-\d\d$')
+        self.assertFalse({'kind', 'folders', 'username', 'muted', 'archived', 'unread'} & set(line))
+        self.assertIn('kind', self.payload('overview_chats', compact=True)['chats'][0])
+        with mock.patch.object(inbox, 'OWN_LOOKUPS', 0):  # not looked at is not «never wrote»
+            p = self.payload('overview_chats', compact=True, refresh=True, kinds=['supergroup'])
+        self.assertEqual(p['my_last_unchecked'], sum('my_last_unchecked' in c for c in p['chats']))
+        self.assertTrue(p['my_last_unchecked'])
+        rec = {'chat': 1, 'name': 'А', 'kind': 'person', 'last_date': None, 'contact': True, 'muted': True, 'muted_until': 'x'}
+        self.assertEqual({k: inbox.compact_record(rec, None).get(k) for k in ('contact', 'muted_until')},
+                         {'contact': True, 'muted_until': 'x'})
+        self.assertIn('compact=true', self.error('overview_chats', limit=101))
+        self.assertIn(SECRET_ID, inbox.shown_by_overview(ME))  # as good a proof for leave_chats
+
+
 class Overview(Flow):
     def test_every_chat_that_is_not_closed_is_listed_once(self):
         p = self.payload('overview_chats')
@@ -4201,28 +4230,43 @@ class ArchiveChats(Flow):
         self.assertNotIn('stopped_by', p)
         self.assertEqual(self.applied('archive_chats')[1]['failed'], [12])
 
-    def test_no_answer_is_unknown_and_stops_the_call(self):
-        self.tg.flow_fails[12] = ConnectionError('lost')
-        p = self.payload('archive_chats', chats=[11, 12, 13], archive=True)
-        self.assertEqual([c['result'] for c in p['chats']], ['archived', 'unknown', 'not_done'])
-        self.assertEqual((p['archived'], p['unknown'], p['not_done'], p['partial'], p['stopped_by']),
-                         (1, 1, 1, True, 'ConnectionError'))
-        self.assertIn('outcome unknown', p['note'])
-        self.assertEqual(self.tg.flow, [('archive', 11)])  # nothing after it was tried
-        applied = self.applied('archive_chats')[1]
-        self.assertEqual((applied['unknown'], applied['not_done']), ([12], [13]))
+    def test_a_list_goes_in_one_request(self):
+        self.payload('archive_chats', chats=[11, 12, 13], archive=True)
+        self.assertEqual(self.tg.moves, [3])
 
-    def test_a_wait_telegram_asks_for_stops_the_call_with_nothing_unknown(self):
+    def test_no_answer_leaves_the_whole_request_unknown(self):
+        self.tg.flow_fails[12] = ConnectionError('lost')
+        p = self.payload('archive_chats', chats=[11, 12, 13, 15], archive=True)
+        self.assertEqual([c['result'] for c in p['chats']], ['unknown'] * 3 + ['unchanged'])
+        self.assertEqual((p['archived'], p['unknown'], p['partial'], p['stopped_by']), (0, 3, True, 'ConnectionError'))
+        self.assertIn('outcome unknown', p['note'])
+        self.assertEqual(self.tg.moves, [3])  # and not repeated one by one
+        self.assertEqual(self.applied('archive_chats')[1]['unknown'], [11, 12, 13])
+
+    def test_no_answer_to_one_chat_stops_the_call_there(self):
+        self.tg.flow_fails.update({11: True, 12: ConnectionError('lost')})  # the list refused, then one by one
+        p = self.payload('archive_chats', chats=[13, 11, 12, 14], archive=True)
+        self.assertEqual([c['result'] for c in p['chats']], ['archived', 'failed', 'unknown', 'not_done'])
+
+    def test_a_wait_telegram_asks_for_stops_the_call_and_is_remembered(self):
         self.tg.flow_fails[11] = FloodWaitError('FLOOD_WAIT_30')
         p = self.payload('archive_chats', chats=[11, 12], archive=True)
         self.assertEqual([c['result'] for c in p['chats']], ['not_done', 'not_done'])
         self.assertEqual((p['archived'], p['partial'], p['stopped_by']), (0, True, 'FLOOD_WAIT_30 (30 s)'))
         self.assertNotIn('unknown', p)
+        self.assertAlmostEqual(dt.datetime.fromisoformat(p['wait_until']).timestamp(), time.time() + 30, delta=5)
+        self.tg.flow_fails.clear()
+        self.assertIn('Telegram asked to wait, until', self.error('archive_chats', chats=[12], archive=True))
+        self.assertEqual(self.tg.moves, [2])
+        self.payload('mute_chats', chats=[12], mute=True)  # the pause is that request's, not every tool's
+        with mock.patch.object(inbox.time, 'time', return_value=time.time() + 40):
+            self.assertEqual(self.payload('archive_chats', chats=[12], archive=True)['archived'], 1)
 
     def test_refusals(self):
         cases = [
-            ({'chats': [], 'archive': True}, 'list of 1 to 100 chats'),
-            ({'chats': list(range(1, 102)), 'archive': True}, 'list of 1 to 100 chats'),
+            ({'chats': [], 'archive': True}, 'list of 1 to 500 chats'),
+            ({'chats': list(range(1, 102)), 'archive': True}, 'takes 1 to 100 chats'),
+            ({'chats': list(range(1, 502)), 'archive': True}, 'list of 1 to 500 chats'),
             ({'chats': [12]}, 'archive'),
             ({'chats': [12], 'archive': 'yes'}, 'true or false'),
             ({'chats': [12, 12], 'archive': True}, 'named twice'),
@@ -4233,13 +4277,399 @@ class ArchiveChats(Flow):
             self.assertIn(words, self.error('archive_chats', **args), args)
         self.assertEqual((self.tg.flow, self.applied('archive_chats')), ([], []))  # every chat is checked before any moves
 
-    def test_the_hourly_limit_counts_what_was_planned(self):
+    def test_the_hourly_limit_counts_what_may_have_happened(self):
         with mock.patch.object(inbox, 'MOVES_PER_HOUR', 2):
+            self.tg.flow_fails[12] = FloodWaitError('FLOOD_WAIT_30')
+            self.payload('archive_chats', chats=[12, 13], archive=True)
+            self.assertEqual(inbox.planned_last_hour('archive_chats'), 0)  # nothing was touched
             self.tg.flow_fails[12] = ConnectionError('lost')
-            self.payload('archive_chats', chats=[12, 13], archive=True)  # one unknown, one not done: both were planned
-            said = self.error('archive_chats', chats=[11], archive=True)
+            with mock.patch.object(inbox, 'wait_until', return_value=0):
+                self.payload('archive_chats', chats=[12, 13], archive=True)
+            self.assertEqual(inbox.planned_last_hour('archive_chats'), 2)  # nobody saw
+            with mock.patch.object(inbox, 'wait_until', return_value=0):
+                said = self.error('archive_chats', chats=[11], archive=True)
         self.assertIn('at most 2 chats an hour, and 2 are in the journal', said)
         self.assertEqual(self.tg.flow, [])
+
+    def test_a_plan_with_no_result_counts_whole(self):
+        for line in ({'phase': 'intent', 'chats': [1, 2, 3]}, {'phase': 'intent', 'chats': [4, 5]},
+                     {'phase': 'applied', 'archived': [4], 'not_done': [5]}):
+            inbox.audit({'tool': 'archive_chats', **line})
+        self.assertEqual(inbox.planned_last_hour('archive_chats'), 4)
+
+
+class Queue(Flow):
+    """A long approved list, worked through by launchd."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, {'HOME': self.tmp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        inbox.QUEUE.plist().parent.mkdir(parents=True, exist_ok=True)
+        inbox.QUEUE.plist().write_bytes(b'set')
+
+    async def connect(self, work):
+        return await work(self.tg)
+
+    def work(self, connect=None, scheduled=True):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = asyncio.run(inbox.work_queue(scheduled, connect or self.connect))
+        return code, out.getvalue()
+
+    def lists(self, **args):
+        with mock.patch.object(inbox, 'schedule_trouble', return_value=''):
+            return self.payload('queued_changes', **args)['lists']
+
+    def test_a_list_is_checked_now_and_done_later(self):
+        p = self.payload('archive_chats', chats=[11, 12, 15, NEWS_ID], archive=True, queue=True)
+        self.assertEqual((p['queued'], p['unchanged'], p['list'], p['at_least_hours']), (3, 1, 1, 0))
+        self.assertEqual(self.tg.flow, [])
+        self.assertEqual(inbox.queue_path().stat().st_mode & 0o777, 0o600)
+        self.assertNotIn('Анна', inbox.queue_path().read_text('utf8'))
+        with mock.patch.object(inbox, 'FLOW_MAX', 2):
+            code, out = self.work()
+        self.assertEqual((code, self.tg.moves), (inbox.OK, [2]))
+        self.assertIn('archived 2, waiting 1', out)
+        self.assertNotIn('Анна', out)
+        self.assertEqual((self.lists()[0]['left'], self.lists()[0]['done']), (1, 2))
+        self.work()
+        done = self.lists()[0]
+        self.assertEqual((done['left'], done['done'], 'ended' in done), (0, 3, True))
+        self.assertIn('queue', [e.get('by') for e in self.journal()])
+        self.assertEqual(self.work(connect=self.fail), (inbox.OK, ''))  # nothing waits: no connection
+
+    def test_the_hours_limit_holds_for_the_queue(self):
+        self.payload('archive_chats', chats=[11, 12, 13], archive=True, queue=True)
+        with mock.patch.object(inbox, 'MOVES_PER_HOUR', 2):
+            self.work()
+            self.assertEqual(self.work(connect=self.fail), (inbox.OK, ''))
+        self.assertEqual(self.lists()[0]['left'], 1)
+
+    def test_a_wait_puts_the_chats_back_and_holds_the_next_run(self):
+        self.payload('archive_chats', chats=[11, 12], archive=True, queue=True)
+        self.tg.flow_fails[11] = FloodWaitError('FLOOD_WAIT_900')
+        self.assertEqual(self.work()[0], inbox.OK)
+        self.assertEqual(self.lists()[0]['left'], 2)
+        self.assertEqual(self.work(connect=self.fail), (inbox.OK, ''))
+        self.assertIn('wait_until', self.payload('queued_changes'))
+
+    def test_a_chat_that_changed_since_is_refused_and_the_rest_done(self):
+        self.payload('overview_chats')
+        self.payload('leave_chats', chats=[CLUB_ID, SECRET_ID, NEWS_ID], invite_only=[SECRET_ID, NEWS_ID], queue=True)
+        with mock.patch.object(CLUB, 'username', None), mock.patch.object(CLUB, 'usernames', None, create=True):
+            write_config({'account_id': ME, 'exclude': [NEWS_ID]})  # closed after his yes; CLUB turned private
+            self.work()
+        self.assertEqual(self.tg.flow, [('leave', SECRET_ID)])
+        got = self.lists()[0]
+        self.assertEqual((got['done'], got['left'], {r['chat'] for r in got['refused']}), (1, 0, {CLUB_ID, NEWS_ID}))
+
+    def test_leaving_is_checked_before_it_waits(self):
+        self.assertIn('has not shown it', self.error('leave_chats', chats=[CLUB_ID], queue=True))
+        self.payload('overview_chats')
+        self.assertIn('is private', self.error('leave_chats', chats=[SECRET_ID], queue=True))
+        self.assertIn('created by the owner', self.error('leave_chats', chats=[MINE_ID], queue=True))
+        self.assertIn('leaves groups and channels', self.error('leave_chats', chats=[11], queue=True))
+        self.assertIn('not one of chats', self.error('leave_chats', chats=[CLUB_ID], invite_only=[1], queue=True))
+        for args, words in (({'chats': [4242]}, 'not in the chat list'), ({'chats': ['@anna']}, 'not in the chat list'),
+                            ({'chats': [11, 11]}, 'named twice'), ({'chats': [777000]}, 'never shown')):
+            self.assertIn(words, self.error('archive_chats', archive=True, queue=True, **args))
+        self.assertFalse(inbox.queue_path().exists())
+
+    def test_a_run_cut_off_is_unknown_and_not_repeated(self):
+        self.payload('archive_chats', chats=[11, 12], archive=True, queue=True)
+
+        async def killed(_work):
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.work(connect=killed)
+        self.assertEqual(self.lists()[0]['in_work'], 2)
+        self.assertEqual(self.work(connect=self.fail), (inbox.OK, ''))
+        self.assertEqual((self.lists()[0]['unknown'], self.lists()[0]['left']), ([11, 12], 0))
+
+    def test_a_call_that_never_began_goes_back(self):
+        self.payload('archive_chats', chats=[11, 12], archive=True, queue=True)
+
+        async def offline(_work):
+            raise inbox.Fail(inbox.ERROR, 'Telegram: ConnectionError')
+        codes = [self.work(connect=offline)[0] for _ in range(inbox.SCHEDULE_PATIENCE)]
+        self.assertEqual(codes[-2:], [inbox.OK, inbox.ERROR])
+        self.assertEqual(self.lists()[0]['left'], 2)
+
+    def test_the_last_word_wins(self):
+        self.payload('archive_chats', chats=[11, 12, 13], archive=True, queue=True)
+        self.payload('archive_chats', chats=[11], archive=False)  # it is not archived yet: still his word
+        self.payload('archive_chats', chats=[12, DIGEST_ID], archive=False, queue=True)
+        first, second = self.lists()
+        self.assertEqual((first['left'], first['replaced'], second['left']), (1, 2, 1))
+        self.assertEqual(self.lists(cancel=[2])[1]['cancelled'], 1)
+        self.assertIn('no list 9', self.error('queued_changes', cancel=[9]))
+        self.work()
+        self.assertEqual(self.tg.flow, [('archive', 13)])
+
+    def test_a_cancel_during_a_run_brings_nothing_back(self):
+        job = {'taken': [1, 2, 3], 'chats': [], 'stop': True, 'unknown': [], 'refused': {}, 'unchanged': 0, 'done': 0, 'cancelled': 4}
+        inbox.settle(job, {'chats': [{'chat': 1, 'result': 'left'}, {'chat': 2, 'result': 'not_done'},
+                                     {'chat': 3, 'result': 'not_done'}]}, {'refused': {}, 'began': True})
+        self.assertEqual((job['done'], job['chats'], job['cancelled'], job['taken']), (1, [], 6, []))
+
+    def during(self, *calls):
+        """A connection that Claude's own calls get to first."""
+        async def connect(work):
+            for tool, args in calls:
+                r = await inbox.call_tool(tool, args, self.connect)
+                self.assertFalse(r['isError'], r)
+            return await work(self.tg)
+        return connect
+
+    def leaving(self):
+        self.payload('overview_chats')
+        self.payload('leave_chats', chats=[CLUB_ID, SECRET_ID], invite_only=[SECRET_ID], queue=True)
+
+    def test_a_cancel_reaches_the_chats_a_run_has_taken(self):
+        self.leaving()
+        self.work(connect=self.during(('queued_changes', {'cancel': [1]})))
+        self.assertEqual(self.tg.flow, [])
+        self.assertEqual((self.lists()[0]['cancelled'], self.lists()[0]['left']), (2, 0))
+
+    def test_his_new_word_reaches_the_chats_a_run_has_taken(self):
+        self.leaving()
+        self.work(connect=self.during(('archive_chats', {'chats': [CLUB_ID], 'archive': True})))
+        self.assertEqual(self.tg.flow, [('archive', CLUB_ID), ('leave', SECRET_ID)])
+        got = self.lists()[0]
+        self.assertEqual((got['done'], got['replaced'], got['left']), (1, 1, 0))
+        self.payload('archive_chats', chats=[11, 12], archive=True, queue=True)
+        self.tg.flow.clear()
+        self.work(connect=self.during(('archive_chats', {'chats': [11], 'archive': False})))
+        self.assertEqual(self.tg.flow, [('archive', 12)])
+
+    def test_a_cancel_between_two_chats_stops_the_second(self):
+        self.leaving()
+        leave = self.tg.leave
+
+        async def and_cancel(*a, **k):
+            await leave(*a, **k)
+            with inbox.session_lock():  # the run holds the session: a cancel neither waits for it nor needs it
+                r = await inbox.call_tool('queued_changes', {'cancel': [1]})
+            self.assertFalse(r['isError'], r)
+        with mock.patch.object(inbox, 'LOCK_WAIT', 0), mock.patch.object(self.tg, 'leave', and_cancel):
+            self.work()
+        self.assertEqual(len(self.tg.flow), 1)
+        self.assertEqual((self.lists()[0]['done'], self.lists()[0]['cancelled']), (1, 1))
+
+    def test_a_call_that_waits_for_the_session_holds_its_chats(self):
+        """Taken by the run or still in the list, named by id or by @username: the run does not come to them
+        while the call waits; the call refused, they are in the list as before."""
+        everyone = list(self.tg.dialog_list)
+        for named in ([SECRET_ID], ['@club']):
+            self.leaving()
+            with inbox.holding('mute_chats', {'chats': named}):
+                self.work()
+                left = self.lists()[-1]['left']
+                self.assertEqual(left, 1 if named == [SECRET_ID] else 2, named)
+                self.assertNotIn(('leave', SECRET_ID), self.tg.flow)
+            self.payload('queued_changes', cancel=[self.lists()[-1]['list']])
+            self.tg.dialog_list, self.tg.flow = list(everyone), []
+            inbox.drop_scan()
+        self.leaving()
+
+        async def connect(work):
+            with inbox.holding('edit_folder', {'folder': 'Люди', 'add': [CLUB_ID]}):
+                return await work(self.tg)
+        self.work(connect=connect)
+        self.assertEqual((self.tg.flow, self.lists()[-1]['left']), ([('leave', SECRET_ID)], 1))
+        self.work()
+        self.assertIn(('leave', CLUB_ID), self.tg.flow)  # nobody holds it any more
+
+    def test_a_real_call_holds_until_it_ends(self):
+        """Also in a list that comes later, with no queue at all when the call began."""
+        seen = []
+        both = [CLUB_ID, SECRET_ID]
+
+        async def connect(work):
+            seen.append((inbox.held_now('leave_chats', both), inbox.held_now('archive_chats', both)))
+            return await work(self.tg)
+        asyncio.run(inbox.call_tool('mute_chats', {'chats': [4242, CLUB_ID], 'mute': True}, connect))  # refused
+        self.assertEqual((seen, inbox.held_marks(), inbox.queue_path().exists()), ([({CLUB_ID}, set())], {}, False))
+        self.assertEqual(inbox.held_path().stat().st_mode & 0o777, 0o600)
+        with inbox.holding('mute_chats', {'chats': [CLUB_ID]}):
+            self.leaving()
+            self.work()
+        self.assertEqual((self.tg.flow, self.lists()[0]['left']), ([('leave', SECRET_ID)], 1))
+        inbox.replace_file(inbox.held_path(), json.dumps(
+            {'killed': {'lists': ['leave_chats'], 'chats': None, 'until': time.time() - 1}}))
+        self.assertEqual(inbox.held_now('leave_chats', both), set())
+        inbox.replace_file(inbox.held_path(), '[')
+        self.assertIn('cannot be read', self.error('mute_chats', chats=[CLUB_ID], mute=True))
+
+    def test_a_chat_called_off_before_the_plan_does_not_lower_the_count(self):
+        self.leaving()
+
+        async def connect(work):
+            with inbox.holding('mute_chats', {'chats': [CLUB_ID]}):
+                return await work(self.tg)
+        self.work(connect=connect)
+        self.assertEqual(self.tg.flow, [('leave', SECRET_ID)])
+        self.assertEqual(inbox.planned_last_hour('leave_chats'), 1)
+
+    def test_a_chat_is_looked_at_again_right_before_it_is_left(self):
+        self.leaving()
+        leave = self.tg.leave
+
+        async def and_hand_over(*a, **k):
+            await leave(*a, **k)
+            SECRET.creator = CLUB.creator = True
+        with mock.patch.object(SECRET, 'creator', False, create=True), mock.patch.object(CLUB, 'creator', False, create=True), \
+                mock.patch.object(self.tg, 'leave', and_hand_over):
+            self.work()
+        got = self.lists()[0]
+        self.assertEqual((len(self.tg.flow), got['done'], got['left'], len(got['refused'])), (1, 1, 0, 1))
+        self.assertIn('created by the owner', got['refused'][0]['error'])
+
+    def test_no_network_at_the_second_look_puts_the_chats_back(self):
+        self.leaving()
+        look, looks = self.tg.peer_dialog, []
+
+        async def then_lost(peer):
+            looks.append(peer)
+            if len(looks) > 2:  # the first look at both chats is over
+                raise ConnectionError('lost')
+            return await look(peer)
+        with mock.patch.object(self.tg, 'peer_dialog', then_lost):
+            code, out = self.work(scheduled=False)
+        got = self.lists()[0]
+        self.assertEqual((code, self.tg.flow, got['left'], 'refused' in got), (inbox.ERROR, [], 2, False), out)
+        self.assertEqual(len(looks), 3)  # the call stopped
+
+    def test_a_cancel_during_the_second_look_is_in_time(self):
+        self.leaving()
+        look, looks = self.tg.peer_dialog, []
+
+        async def and_cancel(peer):
+            looks.append(peer)
+            if len(looks) == 3:
+                await inbox.call_tool('queued_changes', {'cancel': [1]})
+            return await look(peer)
+        with mock.patch.object(self.tg, 'peer_dialog', and_cancel):
+            self.work()
+        got = self.lists()[0]
+        self.assertEqual((self.tg.flow, got['left'], got['cancelled'], 'refused' in got), ([], 0, 2, False))
+
+    def test_a_folder_telegram_refuses_says_what_left_the_queue(self):
+        self.leaving()
+        self.tg.save_fails = 'DIALOG_FILTERS_TOO_MUCH'
+        self.assertIn('taken out of the queue: 1', self.error('edit_folder', folder='Новая', add=[CLUB_ID], create=True))
+
+    def test_a_call_that_fails_after_it_changed_the_queue_says_so(self):
+        real = inbox.audit
+
+        def full(entry):
+            if entry.get('phase') in ('intent', 'queued'):
+                raise OSError('disk full')
+            real(entry)
+        for args in ({}, {'queue': True}):
+            self.payload('archive_chats', chats=[11], archive=True, queue=True)
+            with mock.patch.object(inbox, 'audit', full):
+                self.assertIn('taken out of the queue: 1', self.error('archive_chats', chats=[11], archive=True, **args))
+        self.assertEqual(self.tg.flow, [])
+
+    def test_an_approval_that_ran_out_stops_a_run_too(self):
+        self.leaving()
+        later = time.time() + inbox.QUEUE_HOURS * 3600 + 60
+
+        async def connect(work):
+            with mock.patch.object(inbox.time, 'time', return_value=later):
+                return await work(self.tg)
+        self.work(connect=connect)
+        self.assertEqual(self.tg.flow, [])
+
+    def test_an_outcome_nobody_saw_is_a_failed_run(self):
+        self.payload('archive_chats', chats=[11], archive=True, queue=True)
+        self.tg.flow_fails[11] = ConnectionError('lost')
+        self.assertEqual(self.work(scheduled=False)[0], inbox.ERROR)
+        self.assertEqual((self.lists()[0]['unknown'], self.lists()[0]['left']), ([11], 0))
+
+    def test_a_folder_is_not_saved_when_the_queue_cannot_be_changed(self):
+        self.leaving()
+        self.tg.filters.append(DialogFilter('Новая', id=5, contacts=True))
+        with mock.patch.object(inbox, 'unqueue', side_effect=inbox.Fail(inbox.ERROR, 'no queue')):
+            self.assertIn('no queue', self.error('edit_folder', folder='Новая', add=[CLUB_ID]))
+        self.assertEqual(self.tg.saved_folders, [])
+
+    def test_a_chat_he_decides_to_keep_is_not_left(self):
+        for tool, args in (('archive_chats', {'chats': [CLUB_ID], 'archive': True}), ('mute_chats', {'chats': [CLUB_ID], 'mute': True}),
+                           ('edit_folder', {'folder': 'Новая', 'create': True, 'add': [CLUB_ID]})):
+            self.leaving()
+            self.assertEqual(self.payload(tool, **args)['taken_out_of_queue'], 1, tool)
+            self.assertEqual(self.lists()[-1]['left'], 1, tool)
+        self.leaving()  # already in the folder: still a word to keep it
+        self.tg.filters.append(DialogFilter('Новая', include=[CLUB], id=5))
+        p = self.payload('edit_folder', folder='Новая', add=[CLUB_ID])
+        self.assertEqual((p['unchanged'], p['taken_out_of_queue']), ([CLUB_ID], 1))
+        self.payload('archive_chats', chats=[11], archive=True, queue=True)
+        self.payload('mute_chats', chats=[11], mute=True)  # into the archive and muted go together
+        self.assertEqual(self.lists()[-1]['left'], 1)
+
+    def test_a_call_that_is_refused_takes_nothing_out(self):
+        self.payload('archive_chats', chats=[11, 12], archive=True, queue=True)
+        with mock.patch.object(inbox, 'MOVES_PER_HOUR', 0):
+            self.error('archive_chats', chats=[11], archive=True)
+        self.assertEqual(self.lists()[0]['left'], 2)
+
+    def test_a_pause_asked_for_while_looking_is_kept_too(self):
+        self.payload('archive_chats', chats=[11, 12], archive=True, queue=True)
+        with mock.patch.object(self.tg, 'peer_dialog', side_effect=FloodWaitError('FLOOD_WAIT_30')):
+            self.assertEqual(self.work()[0], inbox.OK)
+        self.assertEqual(self.lists()[0]['left'], 2)
+        self.assertEqual(self.work(connect=self.fail), (inbox.OK, ''))
+        self.assertIn('asked to wait', self.error('archive_chats', chats=[13], archive=True))
+        self.assertIn('asked to wait', self.error('archive_chats', chats=[13], archive=True, queue=True))
+
+    def test_a_yes_runs_out(self):
+        self.payload('archive_chats', chats=[11, 12], archive=True, queue=True)
+        with mock.patch.object(inbox.time, 'time', return_value=time.time() + inbox.QUEUE_HOURS * 3600 + 5):
+            self.assertEqual(self.work(connect=self.fail), (inbox.OK, ''))
+            self.assertEqual(self.lists()[0]['expired'], [11, 12])
+        with mock.patch.object(inbox.time, 'time', return_value=time.time() + inbox.QUEUE_HOURS * 3600 + inbox.QUEUE_KEEP + 99):
+            with inbox.queue_file():
+                pass
+            self.assertEqual(self.lists(), [])
+
+    def test_without_the_schedule_nothing_is_queued(self):
+        inbox.QUEUE.plist().unlink()
+        with mock.patch.object(inbox.sys, 'platform', 'darwin'):
+            self.assertIn('queue on', self.error('archive_chats', chats=[11], archive=True, queue=True))
+
+    def test_another_account_or_a_broken_file_changes_nothing(self):
+        self.payload('archive_chats', chats=[11], archive=True, queue=True)
+        doc = json.loads(inbox.queue_path().read_text())
+        doc[0]['account'] = 5
+        inbox.queue_path().write_text(json.dumps(doc))
+        self.assertIn('another account', self.work()[1])
+        inbox.queue_path().write_text('{')
+        with self.assertRaises(inbox.Fail):
+            self.work()
+        self.assertEqual((self.tg.flow, inbox.queue_path().read_text()), ([], '{'))
+
+    def test_two_runs_do_not_meet(self):
+        self.payload('archive_chats', chats=[11], archive=True, queue=True)
+        with inbox.locked('queue-run.lock'):
+            self.assertIn('another run', self.work(connect=self.fail)[1])
+
+    def test_read_only_works_nothing(self):
+        self.payload('archive_chats', chats=[11], archive=True, queue=True)
+        with mock.patch.dict(os.environ, {'TG_INBOX_READ_ONLY': '1'}):
+            self.assertIn('read-only', self.work()[1])
+        self.assertEqual(self.lists()[0]['left'], 1)
+
+    def test_on_asks_telegram_first(self):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(asyncio.run(inbox.queue_can_run(self.connect)), inbox.OK)
+
+            async def offline(_work):
+                raise inbox.Fail(inbox.ERROR, 'no')
+            self.assertEqual(asyncio.run(inbox.queue_can_run(offline)), inbox.ERROR)
 
 
 class MuteChats(Flow):
@@ -4361,8 +4791,8 @@ class MuteChats(Flow):
         p = self.payload('mute_chats', chats=[11, 12, 13], mute=True)
         self.assertEqual([c['result'] for c in p['chats']], ['muted', 'unknown', 'not_done'])
         self.assertTrue(p['partial'])
-        with mock.patch.object(inbox, 'MUTES_PER_HOUR', 3):
-            self.assertIn('at most 3 chats an hour', self.error('mute_chats', chats=[14], mute=True))
+        with mock.patch.object(inbox, 'MUTES_PER_HOUR', 2):  # the one not touched does not count
+            self.assertIn('at most 2 chats an hour', self.error('mute_chats', chats=[14], mute=True))
 
 
 class RenameContacts(Flow):
@@ -4494,8 +4924,8 @@ class RenameContacts(Flow):
         self.assertEqual([c['result'] for c in p['chats']], ['unknown', 'not_done'])
         self.assertIn('lookup_person', p['note'])  # a contact without a chat is not in overview_chats
         self.assertNotIn('overview_chats', p['note'])
-        with mock.patch.object(inbox, 'RENAMES_PER_HOUR', 3):
-            self.assertIn('rename_contacts: at most 3 chats an hour', self.error('rename_contacts', contacts=two))
+        with mock.patch.object(inbox, 'RENAMES_PER_HOUR', 2):  # one unknown counts, the one not touched does not
+            self.assertIn('rename_contacts: at most 2 chats an hour', self.error('rename_contacts', contacts=two))
         self.assertEqual(self.tg.renamed, [])
 
     def test_claude_is_told_what_the_flags_mean(self):
@@ -4619,14 +5049,15 @@ class Stories(Flow):
         self.assertEqual([c['result'] for c in p['chats']], ['failed', 'failed', 'hidden'])
         self.assertIn('answered no', p['chats'][1]['error'])
         self.tg.stories_refused = set()
-        for error, first in ((FloodWaitError('FLOOD_WAIT_60'), 'not_done'), (TimeoutError(), 'unknown')):
+        for error, first in ((TimeoutError(), 'unknown'), (FloodWaitError('FLOOD_WAIT_60'), 'not_done')):
             self.tg.hidden_ids.clear()
             self.tg.flow_fails[11] = error
             p = self.payload('hide_stories', hide=True)
             self.assertEqual([c['result'] for c in p['chats']], [first, 'not_done', 'not_done'])
             self.assertTrue(p['stopped_by'])
-        self.assertIn('list_stories', p['note'])
-        self.assertNotIn('overview_chats', p['note'])
+            if first == 'unknown':
+                self.assertIn('list_stories', p['note'])
+                self.assertNotIn('overview_chats', p['note'])
 
     def test_an_author_with_no_address_is_counted_and_takes_no_place(self):
         async def stories(hidden):
@@ -4701,8 +5132,8 @@ class LeaveChats(Flow):
             ([777000], 'never shown'),
             ([ME], 'never shown'),
             ([CLUB_ID, CLUB_ID], 'named twice'),
-            ([], 'list of 1 to 10 chats'),
-            ([CLUB_ID] * 11, 'list of 1 to 10 chats'),
+            ([], 'list of 1 to 500 chats'),
+            ([CLUB_ID] * 11, 'takes 1 to 10 chats'),
         ]
         for chats, words in cases:
             self.assertIn(words, self.error('leave_chats', chats=chats, invite_only=[]), chats)
@@ -4712,7 +5143,7 @@ class LeaveChats(Flow):
         self.assertIn('created by the owner', self.error('leave_chats', chats=[-1000000000950]))
         self.assertEqual((self.tg.flow, self.applied('leave_chats')), ([], []))
 
-    def test_ten_an_hour_whatever_became_of_them(self):
+    def test_ten_an_hour_and_an_unknown_one_counts(self):
         self.shown()
         with mock.patch.object(inbox, 'LEAVES_PER_HOUR', 2):
             self.tg.flow_fails[CLUB_ID] = ConnectionError('lost')
@@ -4720,7 +5151,8 @@ class LeaveChats(Flow):
             self.assertEqual([c['result'] for c in p['chats']], ['unknown', 'not_done'])
             self.assertEqual((p['left'], p['partial'], p['stopped_by']), (0, True, 'ConnectionError'))
             self.assertIn('outcome unknown', p['note'])
-            self.assertIn('at most 2 chats an hour', self.error('leave_chats', chats=[SECRET_ID], invite_only=[SECRET_ID]))
+            self.assertIn('at most 2 chats an hour, and 1 are', self.error('leave_chats', chats=[SECRET_ID, NEWS_ID],
+                                                                          invite_only=[SECRET_ID, NEWS_ID]))
         self.assertEqual(self.tg.flow, [])
 
     def test_a_refusal_of_one_chat_is_its_own(self):
@@ -5020,8 +5452,8 @@ class HideStoriesByItself(Flow):
         self.assertEqual(self.tg.flow, [])
 
     def test_launchd_hears_of_a_failure_only_when_it_lasts(self):
-        codes = [self.run_once(scheduled=True, connect=self.offline)[0] for _ in range(inbox.STORIES_PATIENCE)]
-        self.assertEqual(codes, [inbox.OK] * (inbox.STORIES_PATIENCE - 1) + [inbox.ERROR])
+        codes = [self.run_once(scheduled=True, connect=self.offline)[0] for _ in range(inbox.SCHEDULE_PATIENCE)]
+        self.assertEqual(codes, [inbox.OK] * (inbox.SCHEDULE_PATIENCE - 1) + [inbox.ERROR])
         self.assertNotIn('Работа', self.run_once(scheduled=True, connect=self.offline)[1])  # the log holds no names
         self.assertEqual(self.run_once(scheduled=True)[0], inbox.OK)
         self.assertEqual(self.run_once(scheduled=True, connect=self.offline)[0], inbox.OK)  # counted from one again
@@ -5054,20 +5486,20 @@ class HideStoriesByItself(Flow):
         return result, calls, out.getvalue()
 
     def test_on_runs_once_then_schedules_and_off_takes_it_away(self):
-        result, calls, out = self.schedule(lambda: inbox.stories_on(self.connect), codes=[3, 5])  # the first bootstrap refused
+        result, calls, out = self.schedule(lambda: inbox.schedule_on(inbox.STORIES, self.connect), codes=[3, 5])  # the first bootstrap refused
         self.assertEqual((result, calls), (inbox.OK, ['bootout', 'bootstrap', 'bootstrap']))
         self.assertIn('hidden 2', out)
-        doc = inbox.plistlib.loads(inbox.stories_plist().read_bytes())
-        self.assertTrue(inbox.stories_plist().is_relative_to(self.home))
+        doc = inbox.plistlib.loads(inbox.STORIES.plist().read_bytes())
+        self.assertTrue(inbox.STORIES.plist().is_relative_to(self.home))
         self.assertEqual(doc['ProgramArguments'][1:], ['hide-stories', '--scheduled'])
         self.assertTrue(Path(doc['ProgramArguments'][0]).samefile(inbox.__file__))
-        self.assertEqual((doc['StartInterval'], doc['RunAtLoad']), (inbox.STORIES_EVERY, True))
+        self.assertEqual((doc['StartInterval'], doc['RunAtLoad']), (inbox.SCHEDULE_EVERY, True))
         self.assertTrue(doc['EnvironmentVariables']['PATH'].startswith(str(Path(self.tmp.name) / 'uvbin')))
         self.assertEqual(doc['EnvironmentVariables']['XDG_STATE_HOME'], os.environ['XDG_STATE_HOME'])
-        result, calls, out = self.schedule(inbox.stories_off, codes=[0, 113])
-        self.assertEqual((result, calls, inbox.stories_plist().exists()), (inbox.OK, ['bootout', 'print'], False))
+        result, calls, out = self.schedule(lambda: inbox.schedule_off(inbox.STORIES), codes=[0, 113])
+        self.assertEqual((result, calls, inbox.STORIES.plist().exists()), (inbox.OK, ['bootout', 'print'], False))
         self.assertIn('stays hidden', out)
-        self.assertIn('no schedule', self.schedule(inbox.stories_off, codes=[3, 113])[2])
+        self.assertIn('no schedule', self.schedule(lambda: inbox.schedule_off(inbox.STORIES), codes=[3, 113])[2])
 
     def test_the_run_before_the_schedule_sees_what_launchd_will_give_it(self):
         seen = {}
@@ -5076,38 +5508,42 @@ class HideStoriesByItself(Flow):
             seen.update(os.environ)
             return await work(self.tg)
         with mock.patch.dict(os.environ, {'TG_API_ID': '12345', 'TG_API_HASH': FAKE_HASH}):
-            self.assertEqual(self.schedule(lambda: inbox.stories_on(look))[0], inbox.OK)
+            self.assertEqual(self.schedule(lambda: inbox.schedule_on(inbox.STORIES, look))[0], inbox.OK)
             self.assertEqual(os.environ['TG_API_ID'], '12345')  # given back
         self.assertNotIn('TG_API_ID', seen)  # keys of the terminal alone would fail every scheduled run
         self.assertEqual((seen['HOME'], seen['XDG_CONFIG_HOME']), (str(self.home), os.environ['XDG_CONFIG_HOME']))
-        self.assertNotIn(FAKE_HASH.encode(), inbox.stories_plist().read_bytes())
+        self.assertNotIn(FAKE_HASH.encode(), inbox.STORIES.plist().read_bytes())
         with mock.patch.dict(os.environ, {'TG_INBOX_READ_ONLY': '1'}):
-            self.assertIn('read-only', self.schedule(lambda: inbox.stories_on(self.connect))[0])
+            self.assertIn('read-only', self.schedule(lambda: inbox.schedule_on(inbox.STORIES, self.connect))[0])
         inbox.config_path().write_text('{')
-        self.assertNotIn('read-only', self.schedule(lambda: inbox.stories_on(self.connect))[0])
+        self.assertNotIn('read-only', self.schedule(lambda: inbox.schedule_on(inbox.STORIES, self.connect))[0])
 
     def test_no_schedule_is_left_when_it_could_not_work(self):
-        result, calls, _ = self.schedule(lambda: inbox.stories_on(self.offline))
+        result, calls, _ = self.schedule(lambda: inbox.schedule_on(inbox.STORIES, self.offline))
         self.assertIn('no schedule was set', result)
-        self.assertEqual((calls, inbox.stories_plist().exists()), ([], False))
-        result, _, _ = self.schedule(lambda: inbox.stories_on(self.connect), codes=[5] * 21)
+        self.assertEqual((calls, inbox.STORIES.plist().exists()), ([], False))
+        result, _, _ = self.schedule(lambda: inbox.schedule_on(inbox.STORIES, self.connect), codes=[5] * 21)
         self.assertIn('nothing is scheduled', result)
-        self.assertFalse(inbox.stories_plist().exists())
-        for run in (lambda: inbox.stories_on(self.connect), inbox.stories_off):
+        self.assertFalse(inbox.STORIES.plist().exists())
+        for run in (lambda: inbox.schedule_on(inbox.STORIES, self.connect), lambda: inbox.schedule_off(inbox.STORIES)):
             self.assertIn('only macOS has', self.schedule(run, platform='linux')[0])
         with mock.patch.dict(os.environ, {'PATH': self.tmp.name}):
-            self.assertIn('uv is not on PATH', self.schedule(lambda: inbox.stories_on(self.connect))[0])
+            self.assertIn('uv is not on PATH', self.schedule(lambda: inbox.schedule_on(inbox.STORIES, self.connect))[0])
 
     def test_the_command_line_takes_these_words_only(self):
-        with mock.patch.object(inbox, 'stories_on', return_value=0) as on, \
-                mock.patch.object(inbox, 'stories_off', return_value=0) as off, \
+        with mock.patch.object(inbox, 'schedule_on', return_value=0) as on, \
+                mock.patch.object(inbox, 'schedule_off', return_value=0) as off, \
                 mock.patch.object(inbox, 'hide_stories_now', new=mock.AsyncMock(return_value=0)) as now, \
+                mock.patch.object(inbox, 'work_queue', new=mock.AsyncMock(return_value=0)) as work, \
                 contextlib.redirect_stderr(io.StringIO()):
             for argv in ([], ['--scheduled'], ['on'], ['off']):
                 self.assertEqual(inbox.main(['hide-stories', *argv]), 0)
+                self.assertEqual(inbox.main(['queue', *argv]), 0)
             self.assertEqual(inbox.main(['hide-stories', 'everyone']), 2)
-        self.assertEqual((on.call_count, off.call_count), (1, 1))
-        self.assertEqual([c.kwargs for c in now.call_args_list], [{'scheduled': False}, {'scheduled': True}])
+        self.assertEqual([c.args for c in on.call_args_list], [(inbox.STORIES,), (inbox.QUEUE,)])
+        self.assertEqual([c.args for c in off.call_args_list], [(inbox.STORIES,), (inbox.QUEUE,)])
+        for run in (now, work):
+            self.assertEqual([c.kwargs for c in run.call_args_list], [{'scheduled': False}, {'scheduled': True}])
 
 
 FAKE_HASH = 'ab' * 16  # the shape of an API hash, not one
@@ -5177,12 +5613,12 @@ class Doctor(Base):
         with mock.patch.object(inbox, 'launchctl', side_effect=lambda *_: said) as launchctl:
             self.assertNotIn('hide-stories', self.run_doctor()[1])
             launchctl.assert_not_called()  # no schedule, no question
-            inbox.stories_plist().parent.mkdir(parents=True)
-            inbox.stories_plist().write_bytes(b'broken')
+            inbox.STORIES.plist().parent.mkdir(parents=True)
+            inbox.STORIES.plist().write_bytes(b'broken')
             self.assertIn('cannot be read', self.run_doctor()[1])
 
             def runs(program):
-                inbox.stories_plist().write_bytes(inbox.plistlib.dumps({'ProgramArguments': [str(program)]}))
+                inbox.STORIES.plist().write_bytes(inbox.plistlib.dumps({'ProgramArguments': [str(program)]}))
             runs(Path(self.tmp.name) / 'moved' / 'tg-inbox')
             self.assertIn('which is not there', self.run_doctor()[1])
             runs(inbox.__file__)
@@ -5193,11 +5629,11 @@ class Doctor(Base):
             self.assertIn('ended with code 127', self.run_doctor()[1])
             said.returncode = 113
             self.assertIn('launchd does not have it', self.run_doctor()[1])
-            inbox.stories_failures().parent.mkdir(parents=True, exist_ok=True)
-            inbox.stories_failures().write_text(str(inbox.STORIES_PATIENCE))
+            inbox.STORIES.failures().parent.mkdir(parents=True, exist_ok=True)
+            inbox.STORIES.failures().write_text(str(inbox.SCHEDULE_PATIENCE))
             self.assertIn('its last 6 runs failed', self.run_doctor()[1])
         with mock.patch.object(inbox, 'launchctl', side_effect=FileNotFoundError):  # not a Mac
-            inbox.stories_failures().unlink()
+            inbox.STORIES.failures().unlink()
             self.assertIn('launchd cannot be asked', self.run_doctor()[1])
 
     def test_each_missing_rule_is_named(self):
@@ -5608,7 +6044,7 @@ class Docs(unittest.TestCase):
                      'answered_elsewhere', 'greeted_today', 'likely_closed', 'unsolicited', 'bot_mention', 'namesakes',
                      'my_last_unchecked', 'folder_unchecked', 'chats_unchecked', 'muted_unchecked', 'closed_skipped', 'left_for_next_call', 'not_done',
                      'muted_by_default', 'never_wrote', 'scan_limit_in', 'stopped_by', 'closed_chats', 'invite_only',
-                     'masked', 'withheld', 'already_gone', 'failed'):
+                     'masked', 'withheld', 'already_gone', 'failed', 'wait_until', 'expired', 'replaced', 'not_running'):
             self.assertIn(f"'{flag}'", code, flag)
             self.assertIn(flag, self.read('agents/tg-triage.md') + self.read('docs/TOOLS.md') + self.read('docs/SAFETY.md'), flag)
 
@@ -5706,12 +6142,14 @@ class RealTelethon(unittest.TestCase):
         account, sent = self.flow_account()
         anna, family = types.InputPeerUser(11, 1), types.InputPeerChannel(500, 2)
         with self.assertRaises(inbox.Fail):
-            asyncio.run(account.move(anna, True))  # not while reading
+            asyncio.run(account.move([anna], True))  # not while reading
         with account.writing():
-            asyncio.run(account.move(anna, True))
-            asyncio.run(account.move(family, False))
-        self.assertEqual([(type(r).__name__, r.folder_peers[0].peer, r.folder_peers[0].folder_id) for r in sent],
-                         [('EditPeerFoldersRequest', anna, 1), ('EditPeerFoldersRequest', family, 0)])
+            asyncio.run(account.move([anna], True))
+            asyncio.run(account.move([family], False))
+            asyncio.run(account.move([anna, family], True))
+        self.assertEqual([(type(r).__name__, [(p.peer, p.folder_id) for p in r.folder_peers]) for r in sent],
+                         [('EditPeerFoldersRequest', [(anna, 1)]), ('EditPeerFoldersRequest', [(family, 0)]),
+                          ('EditPeerFoldersRequest', [(anna, 1), (family, 1)])])
         was = types.PeerNotifySettings(show_previews=False, silent=True, other_sound=types.NotificationSoundNone(),
                                        stories_muted=True)
         with account.writing():

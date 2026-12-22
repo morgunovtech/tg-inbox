@@ -68,6 +68,18 @@ Without the schedule, a Claude Code session can do it — `hide_stories` with `h
 
 With the `ask` rule gone, other sessions may run the call with no question too — by the `allow` rule, or by a permission mode that decides for itself —, the undo included. What it can do there is hide stories or show them again: only you see the difference, and it can be taken back. `list_stories` with `hidden=true` names the hidden authors who have a story up now; the ids of the others are in the journal, in the `hide_stories` lines — of those tg-inbox hid; whom you hid in Telegram yourself it does not know.
 
+## Long lists by themselves
+
+Telegram limits how fast an account may change its chats, and tg-inbox keeps below that: 300 chats an hour into the archive or out of it, 10 groups or channels left. A longer list you approved can be worked through without a Claude session:
+
+```bash
+bin/tg-inbox queue on
+```
+
+After that Claude may pass `queue: true` to `archive_chats` and `leave_chats`, behind the same confirmation. Every chat is checked at once; the ids, never names, wait in `~/.local/state/tg-inbox/queue.json` (`$XDG_STATE_HOME/tg-inbox/queue.json` if that variable is set); every 10 minutes, while the Mac is awake, macOS runs the next part by the same two tools, with the same guard, limits and journal. A chat that was closed, handed to you or made private in the meantime is left alone and named in `queued_changes`. What is not done in 48 hours is dropped, because your yes was to the chats as they were then. A later decision takes a chat out of the list, also one a run has taken but not come to: archiving it, taking it out of the archive or leaving it — out of both lists; muting it by name or putting it into a folder — out of the list of chats to leave. The answer counts those in `taken_out_of_queue`.
+
+`queued_changes` shows how far a list is and cancels the rest, at once, even while a run is at work; the runs, in counts, are in `~/Library/Logs/tg-inbox-queue.log`. `bin/tg-inbox queue off` stops the schedule only: a list that waits stays, and goes on if you turn the schedule on again within its 48 hours. To drop it, have it cancelled. On another system let cron or a systemd timer run `bin/tg-inbox queue --scheduled`.
+
 ## Read-only
 
 `"read_only": true` in the config, or `TG_INBOX_READ_ONLY=1` in the server's environment, takes the eleven tools that write away: they are not listed and a call to one is refused, so nothing in Telegram can change — no message, no reaction, no read mark, no «listened» on a voice message, no chat archived, muted or left, no folder changed, no contact renamed, no stories hidden, no saved message deleted. Claude reads, triages, drafts and proposes; you send and tidy in Telegram yourself. Use it with an MCP client that does not ask before a tool call, or for the first days with a new setup. The variable closes only the server it is given to: a schedule set by `hide-stories on` goes on — `read_only` in the config stops it, and so does `hide-stories off`.

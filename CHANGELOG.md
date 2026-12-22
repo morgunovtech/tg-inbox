@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.15.0 — 2026-12-22
+
+Long lists take care of themselves. Hundreds of chats to archive go in a few requests, and a list longer than an hour's limit can be left to macOS after your yes. On update: run `bin/tg-inbox queue on` once if you want the queue, and copy `agents/tg-triage.md` again if you use it. No new rule for `permissions.ask`.
+
+- `archive_chats` moves its chats in one request to Telegram instead of one request per chat: a hundred single requests were enough for Telegram to ask for a pause. When Telegram refuses the list because of one chat, the chats go one by one as before. When no answer comes, every chat of the request is `unknown`.
+- `archive_chats` and `leave_chats` take `queue: true`: up to 500 chats, each checked at once, then worked through every 10 minutes within the same hourly limits, with no Claude session open. `tg-inbox queue on` sets the schedule, `queue off` stops it, `doctor` says whether it runs. Each chat is checked again before it is changed, a run that was cut off is reported as unknown and never repeated, and what is not done in 48 hours is dropped.
+- New tool `queued_changes`: how far each list is, what was refused and why, and `cancel` for what is left.
+- The hourly limits no longer count chats a call never came to (`not_done`). Before, a call stopped by Telegram at its first chat used up the limit for all of them.
+- A pause Telegram asks for is remembered: the answer has `wait_until`, and a call of the same tool before that time is refused without asking Telegram.
+- `overview_chats` takes `compact: true`: short lines, up to 300 chats a page, for going through a long list.
+
 ## 1.14.0 — 2026-12-22
 
 Stories hide by themselves. `bin/tg-inbox hide-stories on`, once, and macOS hides everyone's stories every 10 minutes, with no Claude session and no question. And one author no longer keeps everyone's stories in the row. Nothing to do on update unless you want the schedule.

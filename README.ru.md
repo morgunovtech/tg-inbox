@@ -1,9 +1,9 @@
 # tg-inbox
 
+**Zero Inbox в Telegram, при котором ничего важного не теряется: Claude проходит по вашим чатам, показывает, кто ждёт ответа и какие обещания просрочены, готовит ответы и подсказывает, что убрать в архив, заглушить или покинуть.** Работает на вашем компьютере через [Claude Code](https://claude.com/claude-code). Пока вы не согласитесь, ничего не отправляется и не меняется.
+
 [![CI](https://github.com/morgunovtech/tg-inbox/actions/workflows/ci.yml/badge.svg)](https://github.com/morgunovtech/tg-inbox/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-
-**Zero Inbox в Telegram, при котором ничего важного не теряется: Claude проходит по вашим чатам, показывает, кто ждёт ответа и какие обещания просрочены, готовит ответы и подсказывает, что убрать в архив, заглушить или покинуть.** Работает на вашем компьютере через [Claude Code](https://claude.com/claude-code). Пока вы не согласитесь, ничего не отправляется и не меняется.
 
 Это для руководителей, у которых работа идёт в Telegram и которым нельзя пропустить важное сообщение. In English: [README.md](README.md).
 

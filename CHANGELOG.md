@@ -4,7 +4,8 @@
 
 One author no longer keeps everyone's stories in the row. Nothing to do on update.
 
-- `list_stories` and `hide_stories`: when Telegram refuses to say how to address one author — a channel gone private, for example — only that author is left alone, and `hide_stories` counts it in `stories_unchecked`. Before, the whole call failed and nobody was hidden, on every run while that story was up. A flood wait, a lost connection or a dead session still stops the call.
+- `list_stories` and `hide_stories`: when Telegram refuses or fails to say how to address one author — a channel gone private, for example — only that author is left alone, and `hide_stories` counts it in `stories_unchecked`. Before, the whole call failed and nobody was hidden, on every run while that story was up. A flood wait, a lost connection or a dead session still stops the call.
+- The wait Telegram asks only of accounts without Premium (`FLOOD_PREMIUM_WAIT`) stops a call like any other flood wait, in every tool. Before, it counted as a refusal of one chat and the call went on.
 - The descriptions of the two tools say what `stories_unchecked` counts in each: `list_stories` lists an author it has no way to address, `hide_stories` cannot change one and counts it.
 
 ## 1.12.0 — 2026-12-21

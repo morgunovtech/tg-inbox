@@ -389,7 +389,7 @@ def telegram_error(e: BaseException) -> Fail:
     name = type(e).__name__
     if isinstance(e, sqlite3.OperationalError):
         return Fail(ERROR, 'the session is in use by another process: try again')
-    if name == 'FloodWaitError':
+    if name in ('FloodWaitError', 'FloodPremiumWaitError'):
         return Fail(ERROR, f'Telegram asks to wait {getattr(e, "seconds", "?")} s before the next request')
     if name in ('AuthKeyUnregisteredError', 'SessionRevokedError', 'UserDeactivatedError', 'AuthKeyDuplicatedError'):
         return Fail(SETUP, f'the session is no longer valid ({name}): the owner runs `tg-inbox login` in a terminal')
@@ -1322,8 +1322,8 @@ class Telegram:
     async def stories(self, hidden: bool) -> tuple[list[tuple], bool]:
         """([(peer, id, entity, how many stories)] of the authors with stories up now — those shown
         above the chat list, or the hidden ones —, whether the list goes on past what was read).
-        The peer is None where Telegram gave no way to address the author, or refused to: that
-        concerns this author only."""
+        The peer is None where Telegram gave no way to address the author: it refused, or failed
+        on this one. The others are not held up by it, and the next call asks again."""
         from telethon import functions, utils
         out, state = {}, None
         for _ in range(STORY_PAGES):
@@ -1347,7 +1347,7 @@ class Telegram:
                     except Exception as e:
                         if stops_the_call(e):
                             raise
-                        peer = None  # a channel gone private, say
+                        peer = None  # a channel gone private, or a failure of Telegram's own on this one
                 out[cid] = (peer, cid, entity, len(found.stories))
             if not getattr(r, 'has_more', None):
                 return list(out.values()), False
@@ -3351,8 +3351,8 @@ async def resolve_user(ctx: Ctx, chat):
 
 
 # Errors that concern the session or the connection, not one message.
-SESSION_WIDE = frozenset({'FloodWaitError', 'AuthKeyUnregisteredError', 'SessionRevokedError',
-                          'UserDeactivatedError', 'AuthKeyDuplicatedError'})
+SESSION_WIDE = frozenset({'FloodWaitError', 'FloodPremiumWaitError', 'AuthKeyUnregisteredError',
+                          'SessionRevokedError', 'UserDeactivatedError', 'AuthKeyDuplicatedError'})
 
 
 def stops_the_call(e: Exception) -> bool:

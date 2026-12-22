@@ -5447,7 +5447,9 @@ class RealTelethon(unittest.TestCase):
         from telethon.errors import (
             AuthKeyUnregisteredError,
             ChannelPrivateError,
+            FloodPremiumWaitError,
             FloodWaitError,
+            RpcCallFailError,
             UserIdInvalidError,
         )
         account, sent = self.flow_account()
@@ -5496,12 +5498,13 @@ class RealTelethon(unittest.TestCase):
                 raise self.error
 
         three = [author(11, access_hash=7), author(12, min=True, access_hash=1), author(13, access_hash=8)]
-        for error in (ChannelPrivateError(None), UserIdInvalidError(None)):  # of one author: the others stay
+        for error in (ChannelPrivateError(None), UserIdInvalidError(None), RpcCallFailError(None)):  # of one author: the others stay
             client = Refusing(page('s', None, three))
             client.error = error
             found, _cut = asyncio.run(inbox.Telegram(client).stories(False))
             self.assertEqual([(f[1], f[0] is None) for f in found], [(11, False), (12, True), (13, False)])
-        for error in (FloodWaitError(None, 60), AuthKeyUnregisteredError(None), ConnectionError('lost')):
+        for error in (FloodWaitError(None, 60), FloodPremiumWaitError(None, 60), AuthKeyUnregisteredError(None),
+                      ConnectionError('lost')):
             client = Refusing(page('s', None, three))
             client.error = error
             with self.assertRaises(type(error)):  # of the whole session: no further request

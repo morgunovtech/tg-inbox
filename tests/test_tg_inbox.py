@@ -4991,6 +4991,21 @@ class HideStoriesByItself(Flow):
         self.assertIn('stays hidden', out)
         self.assertIn('no schedule', self.schedule(inbox.stories_off, codes=[3, 113])[2])
 
+    def test_the_run_before_the_schedule_sees_what_launchd_will_give_it(self):
+        seen = {}
+
+        async def look(work):
+            seen.update(os.environ)
+            return await work(self.tg)
+        with mock.patch.dict(os.environ, {'TG_API_ID': '12345', 'TG_API_HASH': FAKE_HASH}):
+            self.assertEqual(self.schedule(lambda: inbox.stories_on(look))[0], inbox.OK)
+            self.assertEqual(os.environ['TG_API_ID'], '12345')  # given back
+        self.assertNotIn('TG_API_ID', seen)  # keys of the terminal alone would fail every scheduled run
+        self.assertEqual((seen['HOME'], seen['XDG_CONFIG_HOME']), (str(self.home), os.environ['XDG_CONFIG_HOME']))
+        self.assertNotIn(FAKE_HASH.encode(), inbox.stories_plist().read_bytes())
+        with mock.patch.dict(os.environ, {'TG_INBOX_READ_ONLY': '1'}):
+            self.assertIn('read-only', self.schedule(lambda: inbox.stories_on(self.connect))[0])
+
     def test_no_schedule_is_left_when_it_could_not_work(self):
         result, calls, _ = self.schedule(lambda: inbox.stories_on(self.offline))
         self.assertIn('no schedule was set', result)

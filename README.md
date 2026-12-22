@@ -140,7 +140,7 @@ bin/tg-inbox hide-stories on
 
 It hides everyone shown now and, if that worked, has macOS do the same every 10 minutes while the Mac is awake: no Claude session, no model, no question. An author who posts for the first time is in the row until the next run, at most those 10 minutes; once hidden, they stay hidden. The runs go through the same guard, limits and journal as the tool, and closed chats are left alone. A run that found nobody leaves no journal line; what the others did is in `~/Library/Logs/tg-inbox-stories.log`, in counts. `bin/tg-inbox doctor` says whether the schedule is on and whether its runs fail.
 
-`bin/tg-inbox hide-stories off` stops it, and whoever is hidden stays hidden. `bin/tg-inbox hide-stories` alone hides once. On another system let cron or a systemd timer run `bin/tg-inbox hide-stories --scheduled`. The schedule runs this checkout: after moving it, turn it on again.
+`bin/tg-inbox hide-stories off` stops it, and whoever is hidden stays hidden. `bin/tg-inbox hide-stories` alone hides once. On another system let cron or a systemd timer run `bin/tg-inbox hide-stories --scheduled`. The schedule runs this checkout: after moving it, turn it on again. It does not see your terminal's variables, so the API credentials have to be in the file `credentials_file` names.
 
 Without the schedule, a Claude Code session can do it — `hide_stories` with `hide=true` and no `chats` — with nobody at the keyboard, if you allow exactly that:
 
@@ -152,7 +152,7 @@ With the `ask` rule gone, other sessions may run the call with no question too �
 
 ### Read-only
 
-`"read_only": true` in the config, or `TG_INBOX_READ_ONLY=1` in the server's environment, takes the eleven tools that write away: they are not listed and a call to one is refused, so nothing in Telegram can change — no message, no reaction, no read mark, no «listened» on a voice message, no chat archived, muted or left, no folder changed, no contact renamed, no stories hidden, no saved message deleted. Claude reads, triages, drafts and proposes; you send and tidy in Telegram yourself. Use it with an MCP client that does not ask before a tool call, or for the first days with a new setup.
+`"read_only": true` in the config, or `TG_INBOX_READ_ONLY=1` in the server's environment, takes the eleven tools that write away: they are not listed and a call to one is refused, so nothing in Telegram can change — no message, no reaction, no read mark, no «listened» on a voice message, no chat archived, muted or left, no folder changed, no contact renamed, no stories hidden, no saved message deleted. Claude reads, triages, drafts and proposes; you send and tidy in Telegram yourself. Use it with an MCP client that does not ask before a tool call, or for the first days with a new setup. The variable closes only the server it is given to: a schedule set by `hide-stories on` goes on — `read_only` in the config stops it, and so does `hide-stories off`.
 
 ```bash
 claude mcp remove --scope user tg-inbox

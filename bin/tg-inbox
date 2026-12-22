@@ -5171,14 +5171,34 @@ def stories_agent() -> dict:
             'StandardOutPath': str(stories_log()), 'StandardErrorPath': str(stories_log())}
 
 
+@contextlib.contextmanager
+def launchd_environment(agent: dict):
+    """This process with the environment launchd will give the agent, and nothing of the terminal's."""
+    was = dict(os.environ)
+    kept = {k: was[k] for k in ('HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR') if k in was}
+    os.environ.clear()
+    os.environ.update({**kept, **agent['EnvironmentVariables']})
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(was)
+
+
 def stories_on(connect=None) -> int:
-    """`tg-inbox hide-stories on`: one run here and now, and only if it worked the schedule."""
+    """`tg-inbox hide-stories on`: one run here and now, as launchd will run it, and only if it
+    worked the schedule."""
     if sys.platform != 'darwin':
         raise Fail(REFUSED, '`hide-stories on` sets up launchd, which only macOS has: elsewhere have cron or a systemd '
                             'timer run `tg-inbox hide-stories --scheduled`')
+    if read_only():
+        raise Fail(REFUSED, f'hide-stories: {READ_ONLY}')
     agent = stories_agent()
-    if asyncio.run(hide_stories_now(connect=connect)) != OK:
-        raise Fail(ERROR, 'the run above did not work, so no schedule was set')
+    with launchd_environment(agent):
+        worked = asyncio.run(hide_stories_now(connect=connect)) == OK
+    if not worked:
+        raise Fail(ERROR, 'the run above did not work, so no schedule was set. It runs as launchd would, without the '
+                          'variables of this terminal: TG_API_ID and TG_API_HASH go into the file credentials_file names')
     for folder in (stories_plist().parent, stories_log().parent):
         folder.mkdir(parents=True, exist_ok=True)
     stories_failures().unlink(missing_ok=True)

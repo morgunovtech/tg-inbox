@@ -115,6 +115,7 @@ uv run --no-project --python 3.12 --with telethon==1.46.0 --with morgunov-botkit
 | Правило `permissions.allow` для `hide_stories`, если вы его добавили | тот же файл | убрать `mcp__tg-inbox__hide_stories` из списка `permissions.allow` |
 | Агент `tg-triage`, если вы его скопировали | `~/.claude/agents/tg-triage.md` | удалить файл |
 | Расписание `hide-stories`, если вы его включали | `~/Library/LaunchAgents/tech.morgunov.tg-inbox-stories.plist`, журнал `~/Library/Logs/tg-inbox-stories.log` | `bin/tg-inbox hide-stories off` (до `logout` и до удаления папки проекта), затем удалите журнал |
+| Расписание `queue`, если вы его включали | `~/Library/LaunchAgents/tech.morgunov.tg-inbox-queue.plist`, журнал `~/Library/Logs/tg-inbox-queue.log`, списки `~/.local/state/tg-inbox/queue.json` | `bin/tg-inbox queue off` (до `logout` и до удаления папки с кодом) |
 | Ключи API | файл, указанный в `credentials_file` | посмотреть путь до удаления настроек; удалить файл, если им не пользуется другая программа |
 | Настройки | `$XDG_CONFIG_HOME/tg-inbox/` (по умолчанию `~/.config/tg-inbox/`) | удалить папку |
 | Журнал и сессия | `$XDG_STATE_HOME/tg-inbox/` (по умолчанию `~/.local/state/tg-inbox/`) и `session_dir`, если он задан в настройках | удалить папку; в общем `session_dir` — только `telegram.session` |
@@ -122,7 +123,7 @@ uv run --no-project --python 3.12 --with telethon==1.46.0 --with morgunov-botkit
 
 ## Полное удаление
 
-Если включено расписание `hide-stories`, сначала выполните `bin/tg-inbox hide-stories off`. Потом пройдите по таблице выше, начав с `logout`, и удалите папку с кодом.
+Если включено расписание `hide-stories` или `queue`, сначала выполните `bin/tg-inbox hide-stories off` и `bin/tg-inbox queue off`. Потом пройдите по таблице выше, начав с `logout`, и удалите папку с кодом.
 
 ## Лицензия
 

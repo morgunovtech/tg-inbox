@@ -115,6 +115,7 @@ uv run --no-project --python 3.12 --with telethon==1.46.0 --with morgunov-botkit
 | The `permissions.allow` rule for `hide_stories`, if you added it | the same file | remove `mcp__tg-inbox__hide_stories` from the `permissions.allow` list |
 | The agent `tg-triage`, if you copied it | `~/.claude/agents/tg-triage.md` | delete the file |
 | The schedule of `hide-stories`, if you turned it on | `~/Library/LaunchAgents/tech.morgunov.tg-inbox-stories.plist`, the log `~/Library/Logs/tg-inbox-stories.log` | `bin/tg-inbox hide-stories off` — before `logout` and before deleting the clone —, then delete the log |
+| The schedule of `queue`, if you turned it on | `~/Library/LaunchAgents/tech.morgunov.tg-inbox-queue.plist`, the log `~/Library/Logs/tg-inbox-queue.log`, the lists `~/.local/state/tg-inbox/queue.json` | `bin/tg-inbox queue off` — before `logout` and before deleting the clone |
 | The API credentials | the file named by `credentials_file` in the config | read the path before deleting the config; delete the file unless another tool uses it |
 | Config | `$XDG_CONFIG_HOME/tg-inbox/` (default `~/.config/tg-inbox/`) | delete the folder |
 | Journal and session | `$XDG_STATE_HOME/tg-inbox/` (default `~/.local/state/tg-inbox/`), and `session_dir` if the config sets one | delete the folder; in a shared `session_dir`, only `telegram.session` |
@@ -122,7 +123,7 @@ uv run --no-project --python 3.12 --with telethon==1.46.0 --with morgunov-botkit
 
 ## Removing it completely
 
-If the schedule of `hide-stories` is on, run `bin/tg-inbox hide-stories off` first. Then go through the table above, starting with `logout`, and delete your local clone.
+If the schedule of `hide-stories` or `queue` is on, run `bin/tg-inbox hide-stories off` and `bin/tg-inbox queue off` first. Then go through the table above, starting with `logout`, and delete your local clone.
 
 ## License
 

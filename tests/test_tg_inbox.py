@@ -2236,6 +2236,12 @@ class WaitingContext(Base):
         self.assertEqual((p['my_last_unchecked'], p['hidden_by']), (1, {'unsolicited': 1}))
         self.assertEqual(self.payload('waiting_for_reply', limit=1)['my_last_unchecked'], 1)
 
+        async def gone(ids):
+            return {}
+        self.tg.messages_by_id = gone  # he deleted it: an older promise of his may stand above
+        p = self.payload('waiting_for_reply', hide_closed=True)
+        self.assertEqual((p['my_last_unchecked'], p['hidden_by']), (1, {'unsolicited': 1}))
+
     def test_bots_never_wait(self):
         ids = [c['chat'] for c in self.payload('waiting_for_reply', days=60)['chats']]
         self.assertNotIn(14, ids)
@@ -5070,12 +5076,19 @@ class Stories(Flow):
             self.assertEqual([c['chat'] for c in chats], [11, 12])
             self.assertEqual(['contact' in c for c in chats], [False, True])  # not said is not «no»
 
-        async def wait(peer):
-            raise FloodWaitError('FLOOD_WAIT_30')
+        errors = []
+
+        async def refuse(peer):
+            raise errors[-1]
         self.tg.flow.clear()
-        with mock.patch.object(self.tg, 'entity', wait):  # not this author's alone: the call stops, nobody is hidden
-            self.error('hide_stories', hide=True)
-        self.assertEqual(self.tg.flow, [])
+        with mock.patch.object(self.tg, 'entity', refuse):
+            for error in (FloodWaitError('FLOOD_WAIT_30'), ConnectionError('down'),
+                          ValueError('Request was unsuccessful 6 time(s)')):  # not this author's alone: the call stops
+                errors.append(error)
+                self.error('hide_stories', hide=True)
+                self.assertEqual(self.tg.flow, [])
+            errors.append(KeyError(11))  # Telethon, when Telegram gave nothing for this one
+            self.assertEqual(len(self.payload('list_stories')['chats']), 2)
 
     def test_over_one_calls_size_the_rest_is_named(self):
         with mock.patch.object(inbox, 'FLOW_MAX', 2):
@@ -5510,13 +5523,20 @@ class HideStoriesByItself(Flow):
         self.tg.stories_refused = {NEWS_ID}
         code, out = self.run_once()  # one author among the others: counted, no failure
         self.assertEqual((code, 'hidden 1, failed 1' in out), (inbox.OK, True), out)
-        code, out = self.run_once()  # only the refused one is left
-        self.assertEqual((code, 'hidden 0, failed 1' in out), (inbox.ERROR, True), out)
+        for _ in range(inbox.SCHEDULE_PATIENCE):  # the refused one stays in the row: the schedule works all the same
+            code, out = self.run_once(scheduled=True)
+            self.assertEqual((code, 'hidden 0, failed 1' in out), (inbox.OK, True), out)
+        self.tg.hidden_ids.clear()
+        self.tg.stories_refused = {11, NEWS_ID}
+        code, out = self.run_once()
+        self.assertEqual((code, 'hidden 0, failed 2' in out), (inbox.ERROR, True), out)
 
     def test_a_list_cut_short_is_said(self):
         self.assertNotIn('scan_limit_reached', self.run_once()[1])
         self.tg.hidden_ids.clear()
         self.tg.story_cut = True
+        self.assertIn('scan_limit_reached', self.run_once(scheduled=True)[1])
+        self.tg.story_list = []  # nobody to hide among those read: more may be there
         self.assertIn('scan_limit_reached', self.run_once(scheduled=True)[1])
 
     def test_a_count_that_cannot_be_kept_is_told_at_once(self):

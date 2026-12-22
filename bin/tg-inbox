@@ -1410,10 +1410,8 @@ class Telegram:
                 except TypeError:  # a 'min' author, with no hash to address it by: the session may know it
                     try:
                         peer = await self.client.get_input_entity(found.peer)  # it may ask Telegram
-                    except (ValueError, TypeError):
-                        peer = None
                     except Exception as e:
-                        if stops_the_call(e):
+                        if stops_the_call(e) and not no_such_peer(e):
                             raise
                         peer = None  # a channel gone private, or a failure of Telegram's own on this one
                 out[cid] = (peer, cid, entity, len(found.stories))
@@ -2285,8 +2283,7 @@ async def story_authors(ctx: Ctx, hidden: bool) -> tuple[list[tuple], dict]:
             try:
                 entity = await ctx.tg.entity(a[0]) if a[0] is not None else None
             except Exception as e:
-                # a ValueError is Telethon's «no such peer»: this author's alone, like a refusal
-                if stops_the_call(e) and not isinstance(e, ValueError):
+                if stops_the_call(e) and not no_such_peer(e):
                     raise
                 entity = None
             if entity is None and not closes_by_contact(ctx.config):
@@ -3270,22 +3267,24 @@ async def t_waiting_for_reply(ctx: Ctx, days: int = 14, limit: int = 30, compact
             candidates.append((d, 'mentioned you'))
     candidates.sort(key=lambda c: iso(c[0].message.date) or '', reverse=True)
     shown, hidden_by, looked, checks = [], {}, 0, [UNSOLICITED_CHECKS, MENTION_CHECKS]
-    mine, fetched, not_asked, unchecked = {}, 0, set(), 0
+    mine, fetched, not_known, unchecked = {}, 0, set(), 0
     while len(shown) < limit and looked < len(candidates):
         if looked >= fetched:  # the next fixed-size batch: hidden chats do not shrink it to one request each
             batch = candidates[fetched:fetched + MINE_BATCH]
             fetched += len(batch)
+            asked, got = set(own_last_ids([c for c in batch if c[1] != OWN_PROMISE]).values()), {}
             try:
-                mine.update(await own_last_messages(ctx, batch))
+                got = await own_last_messages(ctx, batch)
             except Fail:
                 raise
             except Exception as e:  # noqa: BLE001 — the list without my_last beats no list
                 print(f'tg-inbox: the owner\'s last messages could not be read ({type(e).__name__})', file=sys.stderr)
-                not_asked.update(own_last_ids([c for c in batch if c[1] != OWN_PROMISE]).values())
+            mine.update(got)
+            not_known |= asked - set(got)  # the request failed, or that one message is not there (he deleted it)
         d, why = candidates[looked]
         looked += 1
         rec = await waiting_record(ctx, d, why, rules, compact, mine.get(pid(d.entity)), checks)
-        blind = rec['chat'] in not_asked  # an overdue promise of his may be there: never hidden
+        blind = rec['chat'] in not_known  # an overdue promise of his may be there: never hidden
         unchecked += blind
         if hide_closed and any(rec.get(flag) for flag in NOISE) and not rec.get('promise_overdue') and not blind:
             for flag in NOISE:  # by flag: «unsolicited» may be an invitation, the owner decides whether to look
@@ -3822,6 +3821,12 @@ def stops_the_call(e: Exception) -> bool:
     refusal of one chat or message concerns that one only."""
     return type(e).__name__ in FLOOD_WAITS or session_is_dead(e) or not hasattr(e, 'message') or isinstance(
         e, (ConnectionError, asyncio.TimeoutError))
+
+
+def no_such_peer(e: Exception) -> bool:
+    """Telethon's own way to say that it does not know one user or chat, or that Telegram gave
+    nothing for it. The ValueError of a request that failed on every retry is not that."""
+    return isinstance(e, (ValueError, LookupError, TypeError)) and not str(e).startswith('Request was unsuccessful')
 
 
 def telegram_code(e: BaseException) -> str:
@@ -5676,12 +5681,13 @@ async def hide_stories_now(scheduled: bool = False, connect=None) -> int:
         p = json.loads(text)['payload']
         counts = {k: p[k] for k in ('hidden', 'unchanged', 'failed', 'unknown', 'not_done', 'left_for_next_call',
                                     'closed_skipped', 'stories_unchecked') if p.get(k) or k == 'hidden'}
-        if p['chats'] or not scheduled:
+        if p['chats'] or p.get('scan_limit_reached') or not scheduled:
             print(at + 'stories: ' + ', '.join(f'{k} {n}' for k, n in counts.items())
                   + (', scan_limit_reached: more authors may be there' if p.get('scan_limit_reached') else '')
                   + (f', stopped by {p["stopped_by"]}' if p.get('stopped_by') else ''))
-        # one refused author among the hidden is only counted; refusals and nobody hidden is a run that did not work
-        bad = bool(p.get('stopped_by') or p.get('unknown') or (p.get('failed') and not p.get('hidden')))
+        # one author Telegram will not hide is only counted: it stays in the row for a day, and every run meets it
+        # again. Several refused and nobody hidden is a run that did not work
+        bad = bool(p.get('stopped_by') or p.get('unknown') or (p.get('failed', 0) > 1 and not p.get('hidden')))
     if not scheduled:
         return ERROR if bad else OK
     return STORIES.count(bad)

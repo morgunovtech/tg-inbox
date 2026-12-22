@@ -5,10 +5,10 @@
 Answers say what they did not cover in three places where they were silent. On update: copy `agents/tg-triage.md` again if you use it.
 
 - `search_messages` answers `truncated: true` when Telegram holds more matches than were looked through, or more were found than `limit` shows. Before, hits in closed chats could use up the page and the answer was a bare `found: 0`.
-- `waiting_for_reply` counts in `my_last_unchecked` the chats where Telegram did not give your own last message — a flood wait, for example. `hide_closed` no longer hides them: an overdue promise of yours may be there.
+- `waiting_for_reply` counts in `my_last_unchecked` the chats where Telegram did not give your own last message — a flood wait, or a message you deleted. `hide_closed` no longer hides them: an overdue promise of yours may be there.
 - `doctor` checks the mode of the file `credentials_file` names, and warns when other users of the machine can read it.
 - `list_stories` and `hide_stories`: a flood wait, a lost connection or a dead session met while one author is looked up stops the call. Before, the call went on to the next request.
-- `tg-inbox hide-stories` says `scan_limit_reached` when the list of authors was cut. A run where Telegram refused and nobody was hidden is a failed run; one refused author among the hidden is only counted.
+- `tg-inbox hide-stories` says `scan_limit_reached` when the list of authors was cut. A run where Telegram refused to hide several authors and hid nobody is a failed run; a single refused author is only counted.
 - A scheduled run that cannot keep its count of failures reports a failure at once. Before, on a full disk, every run counted as the first and none was ever reported.
 
 ## 1.15.0 — 2026-12-22

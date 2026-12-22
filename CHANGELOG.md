@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.12.1 — 2026-12-22
+
+One author no longer keeps everyone's stories in the row. Nothing to do on update.
+
+- `list_stories` and `hide_stories`: when Telegram refuses to say how to address one author — a channel gone private, for example — only that author is left alone, and `hide_stories` counts it in `stories_unchecked`. Before, the whole call failed and nobody was hidden, on every run while that story was up. A flood wait, a lost connection or a dead session still stops the call.
+- The descriptions of the two tools say what `stories_unchecked` counts in each: `list_stories` lists an author it has no way to address, `hide_stories` cannot change one and counts it.
+
 ## 1.12.0 — 2026-12-21
 
 Saved Messages can be sorted. They were closed to every tool; now you can open them, so that Claude goes through them with you, puts what is worth keeping into your notes, lists and files, and deletes what was moved. They stay closed unless you set `"saved_messages": true` in the config (README, «Saved Messages», says what that means). On update: add `mcp__tg-inbox__delete_saved` to `permissions.ask` in `~/.claude/settings.json` (`bin/tg-inbox doctor` says whether it is there), and copy `agents/tg-triage.md` again if you use it.

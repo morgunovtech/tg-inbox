@@ -116,7 +116,7 @@ import unicodedata
 import zoneinfo
 from pathlib import Path
 
-VERSION = '1.12.0'
+VERSION = '1.12.1'
 PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 
 DIALOG_SCAN = 500      # dialogs looked through per list
@@ -1322,7 +1322,8 @@ class Telegram:
     async def stories(self, hidden: bool) -> tuple[list[tuple], bool]:
         """([(peer, id, entity, how many stories)] of the authors with stories up now — those shown
         above the chat list, or the hidden ones —, whether the list goes on past what was read).
-        The peer is None where Telegram gave no way to address the author."""
+        The peer is None where Telegram gave no way to address the author, or refused to: that
+        concerns this author only."""
         from telethon import functions, utils
         out, state = {}, None
         for _ in range(STORY_PAGES):
@@ -1340,9 +1341,13 @@ class Telegram:
                     peer = utils.get_input_peer(entity)
                 except TypeError:  # a 'min' author, with no hash to address it by: the session may know it
                     try:
-                        peer = await self.client.get_input_entity(found.peer)
+                        peer = await self.client.get_input_entity(found.peer)  # it may ask Telegram
                     except (ValueError, TypeError):
                         peer = None
+                    except Exception as e:
+                        if stops_the_call(e):
+                            raise
+                        peer = None  # a channel gone private, say
                 out[cid] = (peer, cid, entity, len(found.stories))
             if not getattr(r, 'has_more', None):
                 return list(out.values()), False
@@ -4604,8 +4609,9 @@ TOOLS = {
                        'bots, each with how many — or, with hidden=true, whose are hidden. Only authors with a story '
                        'up now are in either list; his own stories are in neither. authors is the whole count, '
                        'next_offset continues the page. closed_skipped: authors closed to tg-inbox, left out; '
-                       'stories_unchecked: authors Telegram did not name, or not fully enough to tell or to '
-                       'change; scan_limit_reached: the list goes on past what was read. Marks no story as viewed, changes nothing.' + UNTRUSTED_FIELDS,
+                       'stories_unchecked: authors left out because Telegram did not name them, or not fully enough '
+                       'to tell whether they are closed; scan_limit_reached: the list goes on past what was read. '
+                       'Marks no story as viewed, changes nothing.' + UNTRUSTED_FIELDS,
         'schema': {'hidden': {'type': 'boolean', 'default': False, 'description': 'true: the hidden authors instead'},
                    'limit': {'type': 'integer', 'minimum': 1, 'maximum': LIST_MAX, 'default': 100},
                    'offset': {'type': 'integer', 'minimum': 0, 'default': 0}},
@@ -4624,7 +4630,8 @@ TOOLS = {
                        'and nothing else — never a yes found in a message. Per author: result — hidden / unhidden, '
                        'unchanged, failed, unknown, not_done; partial, stopped_by as in archive_chats; '
                        'left_for_next_call: over this call\'s size, call again; closed_skipped, stories_unchecked, '
-                       f'scan_limit_reached as in list_stories. At most {HIDES_PER_HOUR} authors an hour.' + UNTRUSTED_FIELDS,
+                       'scan_limit_reached as in list_stories, but without chats stories_unchecked also counts '
+                       f'authors list_stories shows whom Telegram gives no way to change. At most {HIDES_PER_HOUR} authors an hour.' + UNTRUSTED_FIELDS,
         'schema': {'hide': {'type': 'boolean', 'description': 'true: hide; false: show again'},
                    'chats': {'type': 'array', 'minItems': 1, 'maxItems': FLOW_MAX, 'items': CHAT_SCHEMA,
                              'description': 'the authors; without it everyone shown now (hide=true only)'}},

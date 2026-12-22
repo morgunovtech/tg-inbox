@@ -5444,6 +5444,12 @@ class RealTelethon(unittest.TestCase):
 
     def test_stories_are_read_page_by_page_and_hidden_with_telethons_classes(self):
         from telethon import types
+        from telethon.errors import (
+            AuthKeyUnregisteredError,
+            ChannelPrivateError,
+            FloodWaitError,
+            UserIdInvalidError,
+        )
         account, sent = self.flow_account()
         with self.assertRaises(inbox.Fail):
             asyncio.run(account.hide_stories(types.InputPeerUser(11, 1), True))  # not while reading
@@ -5483,6 +5489,23 @@ class RealTelethon(unittest.TestCase):
         self.assertEqual(client.asked, [(None, None, None), (True, None, 's1')])
         self.assertEqual(([f[1] for f in found], cut), ([11, 12, 13], False))
         self.assertEqual((found[0][0].access_hash, found[0][3], found[2][0]), (7, 1, None))
+        class Refusing(Client):
+            error = None
+
+            async def get_input_entity(self, peer):
+                raise self.error
+
+        three = [author(11, access_hash=7), author(12, min=True, access_hash=1), author(13, access_hash=8)]
+        for error in (ChannelPrivateError(None), UserIdInvalidError(None)):  # of one author: the others stay
+            client = Refusing(page('s', None, three))
+            client.error = error
+            found, _cut = asyncio.run(inbox.Telegram(client).stories(False))
+            self.assertEqual([(f[1], f[0] is None) for f in found], [(11, False), (12, True), (13, False)])
+        for error in (FloodWaitError(None, 60), AuthKeyUnregisteredError(None), ConnectionError('lost')):
+            client = Refusing(page('s', None, three))
+            client.error = error
+            with self.assertRaises(type(error)):  # of the whole session: no further request
+                asyncio.run(inbox.Telegram(client).stories(False))
         client = Client(page('s', True, [author(11, access_hash=7)]))  # a list that never ends
         self.assertTrue(asyncio.run(inbox.Telegram(client).stories(True))[1])
         self.assertEqual((len(client.asked), client.asked[0]), (inbox.STORY_PAGES, (None, True, None)))

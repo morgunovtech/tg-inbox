@@ -4750,6 +4750,13 @@ class Queue(Flow):
         self.assertEqual((slept, self.tg.moves), ([26], [2]))
         self.assertGreater(inbox.wait_until('leave_chats'), 0)
 
+    def test_a_run_past_its_time_lets_the_session_go_after_one_chat(self):
+        self.leaving()
+        with mock.patch.object(inbox, 'QUEUE_PATIENCE', -1):
+            for done in (1, 2):  # each run gets somewhere
+                self.assertEqual(self.work(scheduled=False)[0], inbox.OK)
+                self.assertEqual(self.lists()[0]['done'], done)
+
     def test_a_chat_closed_or_writing_switched_off_during_a_pause_is_not_left(self):
         for config in ({'exclude': [CLUB_ID, SECRET_ID]}, {'exclude_folders': ['Нет такой']}, {'read_only': True}):
             with self.subTest(config):
@@ -4759,8 +4766,10 @@ class Queue(Flow):
                 async def change(config=config):
                     write_config({'account_id': ME, **config})
                 self.pausing([6], change)
-                self.work()
+                out = self.work()[1]
                 self.assertEqual(self.tg.flow, [])
+                self.assertNotIn('Fail', out)
+                self.assertIn({'read_only': 'read_only', 'exclude_folders': 'exclude_folders'}.get(next(iter(config)), 'waiting 1'), out)
                 self.doCleanups()
 
     def test_a_pause_at_the_second_look_is_waited_out_too(self):

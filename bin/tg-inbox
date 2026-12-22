@@ -2124,7 +2124,8 @@ async def change_chats(ctx: Ctx, tool: str, targets: list[tuple], needed, act, w
         seconds = getattr(e, 'seconds', None)
         if seconds:
             until = int(time.time() + seconds) + 1
-        return telegram_code(e) + (f' ({int(seconds)} s)' if seconds else '')
+        code = error_for_journal(str(e)) if isinstance(e, Fail) else telegram_code(e)
+        return code + (f' ({int(seconds)} s)' if seconds else '')
 
     async def patiently(request, chats: set[int]) -> None:
         while True:
@@ -2167,7 +2168,9 @@ async def change_chats(ctx: Ctx, tool: str, targets: list[tuple], needed, act, w
             if whole:
                 item['result'] = 'not_done' if cid in off else whole
                 continue
-            if stopped or cid in off or called_off(ctx.queued, {cid}):
+            tired = ctx.queued is not None and time.monotonic() > patient_until and any(
+                i.get('result') in (word, 'failed') for i in results)  # the session is let go; the next run goes on
+            if stopped or tired or cid in off or called_off(ctx.queued, {cid}):
                 item['result'] = 'not_done'
                 continue
             try:

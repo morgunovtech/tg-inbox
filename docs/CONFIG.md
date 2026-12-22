@@ -95,7 +95,7 @@ The first line takes the registration of step 4 of the [setup](../README.md#setu
 
 ## What `doctor` checks
 
-`bin/tg-inbox doctor` works offline, without opening the session, and changes nothing. It looks at `uv`, the config, the credentials, the session file and its lock, the file modes, the journal and the `permissions.ask` rules in `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR/settings.json` when that is set), and names each one that is missing. The modes of the file `credentials_file` names it does not check: `chmod 600` it yourself. It reads that one settings file: what a running Claude Code applies (project and managed settings, hooks) it cannot see.
+`bin/tg-inbox doctor` works offline, without opening the session, and changes nothing. It looks at `uv`, the config, the credentials, the session file and its lock, the file modes (of the file `credentials_file` names too), the journal and the `permissions.ask` rules in `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR/settings.json` when that is set), and names each one that is missing. It reads that one settings file: what a running Claude Code applies (project and managed settings, hooks) it cannot see.
 
 ## Another MCP client
 

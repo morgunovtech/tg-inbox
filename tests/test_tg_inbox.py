@@ -261,6 +261,7 @@ class FakeTelegram:
         self.dialog_list = account_dialogs()
         self.filters = [DialogFilterDefault(), DialogFilter('Работа', include=[PeerUser(11)], id=2),
                         DialogFilter('Люди', contacts=True, non_contacts=True, id=3)]
+        self.search_more = False  # Telegram holds more matches than it gave
         self.histories, self.searched, self.sent, self.read_marks, self.history_calls = {}, [], [], [], []
         self.reactions, self.transcribed = [], []
         self.transcripts = {}
@@ -565,7 +566,7 @@ class FakeTelegram:
         self.searched_since = since
         msgs = [Msg(105, 'отчёт готов', peer=PeerUser(11)), Msg(901, 'отчёт в канале', peer=PeerChannel(600)),
                 Msg(501, 'отчёт и токен', peer=PeerUser(93372553)), Msg(701, 'отчёт себе', peer=PeerUser(ME))]
-        return msgs, {11: ANNA, -1000000000600: NEWS, 93372553: FATHER, ME: SELF}
+        return msgs, {11: ANNA, -1000000000600: NEWS, 93372553: FATHER, ME: SELF}, self.search_more
 
     async def save_folder(self, fid, title, base, pinned, include, exclude):
         assert self.writes, 'folder change outside writing()'
@@ -1472,8 +1473,8 @@ class Search(Base):
         real = self.tg.search
 
         async def search(*a):
-            msgs, entities = await real(*a)
-            return [*msgs, Msg(50, 'старый отчёт', peer=PeerUser(11), ago=dt.timedelta(days=8))], entities
+            msgs, entities, more = await real(*a)
+            return [*msgs, Msg(50, 'старый отчёт', peer=PeerUser(11), ago=dt.timedelta(days=8))], entities, more
         self.tg.search = search
         ids = lambda **a: [m['id'] for m in self.payload('search_messages', query='отчёт', **a)['messages']]
         self.assertEqual(ids(), [105, 50])
@@ -1482,6 +1483,26 @@ class Search(Base):
         self.assertAlmostEqual((dt.datetime.now(dt.UTC) - self.tg.searched_since).total_seconds(), 7 * 86400, delta=60)
         self.assertNotIn(50, ids(days=7, chat=11))  # one chat's search has no date of its own: filtered here
         self.error('search_messages', query='отчёт', days=0)
+        self.tg.search_more = True  # what one chat holds back is older than the last message seen; across chats it is not
+        self.assertNotIn('truncated', self.payload('search_messages', query='отчёт', days=7, chat=11))
+        self.assertTrue(self.payload('search_messages', query='отчёт', days=7)['truncated'])
+
+    def test_a_search_that_did_not_see_everything_says_so(self):
+        self.assertNotIn('truncated', self.payload('search_messages', query='отчёт'))
+        self.assertNotIn('truncated', self.payload('search_messages', query='отчёт', limit=1))  # one match, all of them
+        hits = [Msg(i, 'отчёт', peer=PeerUser(11)) for i in (105, 104)]
+
+        async def search(*_a):
+            return hits, {11: ANNA, 93372553: FATHER}, self.tg.search_more
+        self.tg.search = search
+        p = self.payload('search_messages', query='отчёт', limit=1)
+        self.assertEqual((p['found'], p['truncated']), (1, True))  # a second one is in hand and not shown
+        self.assertNotIn('truncated', self.payload('search_messages', query='отчёт', limit=2))
+        self.tg.search_more = True
+        self.assertTrue(self.payload('search_messages', query='отчёт', limit=2)['truncated'])
+        hits = [Msg(501, 'отчёт', peer=PeerUser(93372553))]  # a closed chat took the whole page
+        p = self.payload('search_messages', query='отчёт')
+        self.assertEqual((p['found'], p['truncated']), (0, True))
 
 
 class SendReplies(Sending):
@@ -2197,9 +2218,23 @@ class WaitingContext(Base):
     def test_without_my_last_the_list_still_comes(self):
         async def broken(ids):
             raise RuntimeError('flood')
+        self.assertNotIn('my_last_unchecked', self.payload('waiting_for_reply'))
         self.tg.messages_by_id = broken
-        anna = next(c for c in self.payload('waiting_for_reply')['chats'] if c['chat'] == 11)
-        self.assertNotIn('my_last', anna)
+        p = self.payload('waiting_for_reply')
+        self.assertNotIn('my_last', next(c for c in p['chats'] if c['chat'] == 11))
+        self.assertEqual(p['my_last_unchecked'], 1)  # not the stranger, who has read nothing of his, nor the group
+
+    def test_a_chat_whose_my_last_was_refused_is_not_hidden(self):
+        anna = self.tg._dialog(11)
+        anna.message, anna.dialog.top_message = Msg(106, 'спасибо 🙏'), 106
+
+        async def wait(ids):
+            raise FloodWaitError('FLOOD_WAIT_30')
+        self.tg.messages_by_id = wait
+        p = self.payload('waiting_for_reply', hide_closed=True)
+        self.assertTrue(next(c for c in p['chats'] if c['chat'] == 11)['likely_closed'])  # his overdue promise may be there
+        self.assertEqual((p['my_last_unchecked'], p['hidden_by']), (1, {'unsolicited': 1}))
+        self.assertEqual(self.payload('waiting_for_reply', limit=1)['my_last_unchecked'], 1)
 
     def test_bots_never_wait(self):
         ids = [c['chat'] for c in self.payload('waiting_for_reply', days=60)['chats']]
@@ -5035,6 +5070,13 @@ class Stories(Flow):
             self.assertEqual([c['chat'] for c in chats], [11, 12])
             self.assertEqual(['contact' in c for c in chats], [False, True])  # not said is not «no»
 
+        async def wait(peer):
+            raise FloodWaitError('FLOOD_WAIT_30')
+        self.tg.flow.clear()
+        with mock.patch.object(self.tg, 'entity', wait):  # not this author's alone: the call stops, nobody is hidden
+            self.error('hide_stories', hide=True)
+        self.assertEqual(self.tg.flow, [])
+
     def test_over_one_calls_size_the_rest_is_named(self):
         with mock.patch.object(inbox, 'FLOW_MAX', 2):
             p = self.payload('hide_stories', hide=True)
@@ -5464,6 +5506,26 @@ class HideStoriesByItself(Flow):
         code, out = self.run_once()
         self.assertEqual((code, 'stopped by' in out), (inbox.ERROR, True))
 
+    def test_a_run_that_was_refused_everywhere_is_a_failure(self):
+        self.tg.stories_refused = {NEWS_ID}
+        code, out = self.run_once()  # one author among the others: counted, no failure
+        self.assertEqual((code, 'hidden 1, failed 1' in out), (inbox.OK, True), out)
+        code, out = self.run_once()  # only the refused one is left
+        self.assertEqual((code, 'hidden 0, failed 1' in out), (inbox.ERROR, True), out)
+
+    def test_a_list_cut_short_is_said(self):
+        self.assertNotIn('scan_limit_reached', self.run_once()[1])
+        self.tg.hidden_ids.clear()
+        self.tg.story_cut = True
+        self.assertIn('scan_limit_reached', self.run_once(scheduled=True)[1])
+
+    def test_a_count_that_cannot_be_kept_is_told_at_once(self):
+        with mock.patch.object(Path, 'write_text', side_effect=OSError('disk full')):
+            code, out = self.run_once(scheduled=True, connect=self.offline)
+        self.assertEqual((code, 'cannot be kept (OSError)' in out), (inbox.ERROR, True), out)
+        with mock.patch.object(Path, 'unlink', side_effect=PermissionError):  # an old count would stay
+            self.assertEqual(self.run_once(scheduled=True)[0], inbox.ERROR)
+
     def test_read_only_hides_nobody(self):
         with mock.patch.dict(os.environ, {'TG_INBOX_READ_ONLY': '1'}):
             code, out = self.run_once()
@@ -5706,6 +5768,16 @@ class Doctor(Base):
         self.assertIn(f'the config {inbox.config_path()} is open to other users', out)
         self.assertIn('the session file', out)
         self.assertIn('chmod 600', out)
+
+    def test_a_credentials_file_open_to_others_is_warned_about(self):
+        self.set_up()
+        self.settings(permissions={'ask': list(inbox.ASK_RULES)})
+        keys = Path(self.tmp.name) / 'keys.env'
+        self.assertNotIn('the credentials file', self.run_doctor()[1])
+        keys.chmod(0o644)
+        code, out = self.run_doctor()
+        self.assertEqual(code, inbox.OK)
+        self.assertIn(f'the credentials file {keys} is open to other users of this machine: chmod 600 it', out)
 
     def test_a_broken_config_fails_without_a_trace(self):
         self.set_up()
@@ -6165,6 +6237,29 @@ class RealTelethon(unittest.TestCase):
         self.assertIsInstance(forever.settings.sound, types.NotificationSoundNone)
         self.assertEqual(int(unmute.settings.mute_until.timestamp()), 0)  # said aloud: «not muted» beats the default
         self.assertIn((0).to_bytes(4, 'little'), bytes(unmute))
+
+    def test_a_search_knows_whether_telegram_holds_more(self):
+        from telethon import types
+        from telethon.helpers import TotalList
+        hit = types.Message(id=9, peer_id=types.PeerUser(11), date=NOW, message='отчёт')
+        part = {'messages': [hit], 'topics': [], 'users': [], 'chats': []}
+
+        async def more(answer, peer=None):
+            async def ask(_request):
+                return answer
+
+            async def get_messages(_peer, limit, search):
+                return answer
+            ask.get_messages = get_messages
+            return (await inbox.Telegram(ask).search('отчёт', peer, 40))[2]
+        for answer, want in ((types.messages.Messages(**part), False),
+                             (types.messages.MessagesSlice(count=1, **part), False),
+                             (types.messages.MessagesSlice(count=7, **part), True),
+                             (types.messages.MessagesSlice(count=1, next_rate=5, **part), True)):
+            self.assertIs(asyncio.run(more(answer)), want)
+        found = TotalList([hit])
+        for found.total, want in ((1, False), (2, True)):
+            self.assertIs(asyncio.run(more(found, peer=11)), want)
 
     def test_stories_are_read_page_by_page_and_hidden_with_telethons_classes(self):
         from telethon import types

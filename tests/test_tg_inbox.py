@@ -5536,25 +5536,65 @@ class Docs(unittest.TestCase):
     def read(self, name):
         return (ROOT / name).read_text('utf8')
 
-    def test_the_readme_names_every_tool_and_every_rule(self):
+    def test_the_tools_page_names_every_tool(self):
+        rows = [line.split('`')[1] for line in self.read('docs/TOOLS.md').splitlines() if line.startswith('| `')]
+        self.assertEqual(sorted(rows), sorted(inbox.TOOLS))
+
+    def test_both_readmes_carry_every_rule(self):
+        for name, count in (('README.md', 'The eleven `permissions.ask` rules'), ('README.ru.md', 'Одиннадцать правил `permissions.ask`')):
+            readme = self.read(name)
+            snippet = next(line for line in readme.splitlines() if '"permissions"' in line and '"ask"' in line)
+            self.assertEqual(set(json.loads(snippet)['permissions']['ask']), set(inbox.ASK_RULES), name)
+            self.assertIn(count, readme, name)
+            for word in ('tg-inbox doctor', 'agents/tg-triage.md', '~/.claude/agents/tg-triage.md', 'docs/TOOLS.md',
+                         'docs/CONFIG.md', 'docs/SAFETY.md', 'SECURITY.md'):
+                self.assertIn(word, readme, f'{name}: {word}')
+        for name in ('README.md', 'docs/TOOLS.md', 'docs/CONFIG.md', 'docs/SAFETY.md'):
+            text = self.read(name)
+            self.assertNotRegex(text, r'(?i)\bfour\b', name)  # there were four rules once
+            self.assertNotRegex(text, r'(?i)\bfive (tools|rules|entries|`permissions)', name)  # and five before 1.6.0
+        self.assertEqual(len(inbox.ASK_RULES), 11)  # a twelfth tool that writes changes the READMEs' count too
+
+    def test_the_readme_has_the_sections_doctor_sends_to(self):
         readme = self.read('README.md')
-        for name in inbox.TOOLS:
-            self.assertIn(f'| `{name}` |', readme, name)
-        snippet = next(line for line in readme.splitlines() if '"permissions"' in line and '"ask"' in line)
-        self.assertEqual(set(json.loads(snippet)['permissions']['ask']), set(inbox.ASK_RULES))
-        self.assertNotRegex(readme, r'(?i)\bfour\b')  # there were four rules once
-        self.assertNotRegex(readme, r'(?i)\bfive (tools|rules|entries|`permissions)')  # and five before 1.6.0
-        self.assertIn('The eleven `permissions.ask` rules', readme)
-        self.assertEqual(len(inbox.ASK_RULES), 11)  # a twelfth tool that writes changes the README's count too
-        self.assertIn('claude mcp add --scope user tg-inbox --env TG_INBOX_READ_ONLY=1 -- ', readme)  # the name before --env
-        for word in ('tg-inbox doctor', '`exclude_folders`', '`timezone`', '`read_only`', 'TG_INBOX_READ_ONLY',
-                     'agents/tg-triage.md', '~/.claude/agents/tg-triage.md', 'stale_context', 'outcome unknown'):
-            self.assertIn(word, readme, word)
+        self.assertIn('\n## Setup\n', readme)
+        self.assertIn('Hiding stories by itself', readme)
+        steps = readme.split('\n## Setup\n')[1].split('\n## ')[0]
+        self.assertIn('config.json', steps.split('\n2. ')[1].split('\n3. ')[0])
+        self.assertIn('"permissions"', steps.split('\n4. ')[1].split('\n5. ')[0])
+
+    def test_the_config_page_names_the_keys_and_the_safety_page_the_refusals(self):
+        config = self.read('docs/CONFIG.md')
+        self.assertIn('claude mcp add --scope user tg-inbox --env TG_INBOX_READ_ONLY=1 -- ', config)  # the name before --env
+        for word in ('`credentials_file`', '`exclude`', '`exclude_folders`', '`timezone`', '`saved_messages`', '`media_max_mb`',
+                     '`read_only`', '`session_dir`', 'tg-inbox doctor', 'agents/tg-triage.md'):
+            self.assertIn(word, config, word)
+        for word in ('stale_context', 'outcome unknown'):
+            self.assertIn(word, self.read('docs/SAFETY.md'), word)
+
+    def test_every_local_link_of_the_documents_leads_somewhere(self):
+        import re
+
+        def anchors(text):
+            heads = re.findall(r'^#+ (.+)$', re.sub(r'(?ms)^ *```.*?^ *```', '', text), re.MULTILINE)
+            return {re.sub(r'[^\w\- ]', '', h.lower()).replace(' ', '-') for h in heads}
+        for name in ('README.md', 'README.ru.md', 'SECURITY.md', 'docs/TOOLS.md', 'docs/CONFIG.md', 'docs/SAFETY.md'):
+            text = self.read(name)
+            for link in re.findall(r'\]\(([^)\s]+)\)|<img src="([^"]+)"', text):
+                link = link[0] or link[1]
+                if '://' in link:
+                    continue
+                path, _, anchor = link.partition('#')
+                target = (ROOT / name).parent / path if path else ROOT / name
+                self.assertTrue(target.exists(), f'{name}: {link}')
+                if anchor:
+                    self.assertIn(anchor, anchors(target.read_text('utf8')), f'{name}: {link}')
 
     def test_the_readme_promises_nothing_about_what_claude_reads(self):
         readme = self.read('README.md')
         self.assertNotIn('Nothing leaves your account', readme)  # what Claude reads goes to the model
         self.assertIn('goes to the model', readme)
+        self.assertIn('уходит модели', self.read('README.ru.md'))
         self.assertIn('Where the data goes', self.read('SECURITY.md'))
 
     def test_the_changelog_opens_with_this_version(self):
@@ -5570,7 +5610,7 @@ class Docs(unittest.TestCase):
                      'muted_by_default', 'never_wrote', 'scan_limit_in', 'stopped_by', 'closed_chats', 'invite_only',
                      'masked', 'withheld', 'already_gone', 'failed'):
             self.assertIn(f"'{flag}'", code, flag)
-            self.assertIn(flag, self.read('agents/tg-triage.md') + self.read('README.md'), flag)
+            self.assertIn(flag, self.read('agents/tg-triage.md') + self.read('docs/TOOLS.md') + self.read('docs/SAFETY.md'), flag)
 
     def agent(self):
         text = self.read('agents/tg-triage.md')

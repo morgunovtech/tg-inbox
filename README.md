@@ -19,7 +19,7 @@ You ask: «What do I need to answer in Telegram?» Claude comes back with one nu
 
 - **Shows who is waiting.** Chats where the last word is not yours, including the ones you opened and forgot, and groups with a mention you haven't opened.
 - **Keeps promises in sight.** Yours that are overdue, and what others promised you, with a reminder in Saved Messages if you want one.
-- **Drafts replies from the chat itself.** It notices that you already answered this person in a shared group, already said hello today, or know two people with the same first name.
+- **Drafts replies from the chat itself.** It notices that you already answered this person in a shared group, already said hello today, or know two people with the same first name. Before a draft it looks through the last 12 months of the chat: what each side promised, which files were sent, which questions seem to be left open.
 - **Cuts the noise.** It goes through every chat, the archive and channels too, and suggests what to archive, mute, leave or put in a folder.
 - **Reads quietly.** Reading marks nothing as read, so senders see no read receipt. An approved reply or reaction does mark the chat as read at once, even when the text is scheduled for later.
 
@@ -31,7 +31,7 @@ You ask: «What do I need to answer in Telegram?» Claude comes back with one nu
 
 **What Claude reads goes to the model** behind your Claude Code, under your provider's terms: chat names, last messages and the text of the chats it opens. tg-inbox itself talks only to Telegram. Telegram's login codes are never shown. To keep a chat or a folder out, name it in the [config](docs/CONFIG.md#keys); archiving does not hide it.
 
-**What it can miss.** A triage covers the newest 500 chats and the last 14 days unless you ask for more days. An overdue promise of yours is found up to 60 days back only in a private chat where it is still the last message. The archive is looked at when you ask. Promises are recognised by common Russian and English phrases, so an unusual one can slip by. A search returns up to 50 messages. When a list of chats or a search is cut short, tg-inbox says so.
+**What it can miss.** A triage covers the newest 500 chats and the last 14 days unless you ask for more days. An overdue promise of yours is found up to 60 days back only in a private chat where it is still the last message. The archive is looked at when you ask. Promises are recognised by common Russian and English phrases, so an unusual one can slip by; so can an open question. What was said in voice messages is not in that look. A search returns up to 50 messages. When a list of chats or a search is cut short, tg-inbox says so.
 
 More: [how the limits are enforced](docs/SAFETY.md), [the threat model and how to report a vulnerability](SECURITY.md).
 

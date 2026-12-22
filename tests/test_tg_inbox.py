@@ -290,6 +290,8 @@ class FakeTelegram:
         self.saved_list, self.clearable, self.cleared, self.clear_fails, self.undeletable = [], frozenset(), [], None, set()
         self.look_fails, self.saved_names, self.saved_empty = None, {}, set()
         self.birthday_list, self.birthday_calls, self.birthdays_fail = [], 0, None  # [(User, birthday)]
+        self.document_calls, self.documents_fail, self.history_fails = [], None, {}
+        self.common_calls = []
 
     @contextlib.contextmanager
     def writing(self):
@@ -495,6 +497,7 @@ class FakeTelegram:
         return {i: there[i] for i in ids if i in there}
 
     async def common_chats(self, peer):
+        self.common_calls.append(peer)
         chats = self.common.get(peer, [])
         return chats, self.common_totals.get(peer, len(chats))
 
@@ -554,12 +557,21 @@ class FakeTelegram:
         if isinstance(peer, str) and self._dialog(peer) is not None:
             peer = inbox.pid(self._dialog(peer).entity)  # an @username is the same chat as its id
         self.history_calls.append((peer, limit, before_id, after_id))
+        if peer in self.history_fails:
+            raise self.history_fails[peer]
         msgs = self.histories.get(peer, [])
         if after_id is not None:  # forward: the first ones after the cursor
             msgs = [m for m in msgs if m.id > after_id][:limit]
         else:  # back: the last ones before the cursor
             msgs = [m for m in msgs if not before_id or m.id < before_id][-limit:]
         return msgs, {11: ANNA, 12: STRANGER, 777000: CODES, 93372553: FATHER}
+
+    async def documents(self, peer, limit):
+        self.document_calls.append((peer, limit))
+        if self.documents_fail:
+            raise self.documents_fail
+        found = [m for m in reversed(self.histories.get(peer, [])) if inbox.media_kind(m) == 'document']
+        return found[:limit], {11: ANNA, 93372553: FATHER}, len(found)
 
     async def search(self, query, peer, limit, archived=False, since=None):
         self.searched.append((query, peer, limit) + ((archived,) if archived else ()))
@@ -2428,6 +2440,257 @@ def born(day, year=None):
     return SimpleNamespace(day=day.day, month=day.month, year=year)
 
 
+class BriefPeople(Base):
+    """brief_people: what a draft to a person is written from, in one call and without a write."""
+
+    DAY = dt.timedelta(days=1)
+
+    def talk(self, chat, *msgs):
+        """The chat's history; its last message is the dialog's too."""
+        self.tg.histories[chat] = list(msgs)
+        d = self.tg._dialog(chat)
+        d.message, d.dialog.top_message = msgs[-1], msgs[-1].id
+        return d
+
+    def brief(self, chat=11, **args):
+        return self.payload('brief_people', chats=[chat], **args)['chats'][0]
+
+    def long_talk(self, count, chat=11, **kw):
+        """`count` messages an hour apart, the owner's and theirs in turn; the last one is theirs."""
+        return self.talk(chat, *(Msg(1000 + i, f'строка {i}', out=(count - i) % 2 == 0, ago=dt.timedelta(hours=count - i), **kw)
+                                 for i in range(count)))
+
+    def test_who_it_is_and_the_newest_messages(self):
+        self.talk(11, Msg(104, 'Привет'), Msg(105, 'Когда будет готово?'))
+        p = self.brief()
+        self.assertEqual((p['chat'], p['name'], p['username'], p['contact'], p['kind']), (11, 'Анна', '@anna', True, 'person'))
+        self.assertEqual(p['common_groups'], [{'chat': -1000000000500, 'name': 'Семья'}])
+        self.assertEqual([m['id'] for m in p['messages']], [104, 105])
+        self.assertNotIn('sender', p['messages'][0])
+        self.assertEqual((p['history']['first']['id'], p['history']['last']['id'], p['history']['last']['from']), (104, 105, 'them'))
+        self.assertNotIn('topic', p)
+        self.assertEqual((self.tg.read_marks, self.tg.sent, self.tg.writes), ([], [], False))
+
+    def test_the_shared_groups_are_asked_for_once(self):
+        self.talk(11, Msg(105, 'Когда будет готово?'))
+        self.brief()
+        self.assertEqual((self.tg.common_calls, self.tg.group_top_calls), ([11], 0))  # the scan has the groups
+
+    def test_a_group_a_bot_and_a_closed_chat_are_refused_one_by_one(self):
+        self.talk(11, Msg(105, 'Когда будет готово?'))
+        got = self.payload('brief_people', chats=[-1000000000500, 14, 777000, 11])['chats']
+        for rec, why in zip(got, ('is not a person', 'is a bot', 'never shown'), strict=False):
+            self.assertIn(why, rec['error'])
+        self.assertEqual(got[3]['chat'], 11)
+
+    def test_a_person_with_no_chat_yet_is_only_named(self):
+        p = self.brief('@cmo_person')
+        self.assertEqual((p['chat'], p['direct_chat'], p['messages']), (20, False, []))
+        self.assertNotIn('seen_up_to', p)
+        self.assertEqual(self.tg.history_calls, [])
+
+    def test_namesakes_of_the_main_list_are_named(self):
+        self.tg.dialog_list += [Dialog(User(31, 'Анна Вторая'), Msg(3101, 'привет')),
+                                Dialog(User(32, 'Анна Третья'), Msg(3201, 'привет'), archived=True)]
+        self.talk(11, Msg(105, 'Когда будет готово?'))
+        self.assertEqual(self.brief()['namesakes'], [31])
+
+    def test_a_scan_that_failed_or_was_cut_is_said(self):
+        self.talk(11, Msg(105, 'Когда будет готово?'))
+        with mock.patch.object(inbox, 'DIALOG_SCAN', 3):
+            self.assertTrue(self.payload('brief_people', chats=[11])['scan_limit_reached'])
+        self.assertEqual(self.tg.group_top_calls, 1)  # a cut list does not stand for all the groups
+        self.tg.scan_fails = RPCError('FOLDER_ID_INVALID')
+        self.assertTrue(self.payload('brief_people', chats=[11])['namesakes_unchecked'])
+
+    def test_pauses_say_who_was_silent(self):
+        self.talk(11, Msg(1, 'Познакомишь с Борисом?', ago=200 * self.DAY), Msg(2, 'Привет ещё раз', ago=100 * self.DAY),
+                  Msg(3, 'Как дела', out=True, ago=99 * self.DAY), Msg(4, 'Ау', out=True, ago=40 * self.DAY),
+                  Msg(5, 'Спасибо', ago=39 * self.DAY), Msg(6, 'Это снова я', ago=3 * self.DAY))
+        h = self.brief()['history']
+        self.assertEqual([(p['after_id'], p['days'], p['silent'], p['resumed_by']) for p in h['pauses']],
+                         [(1, 100, 'me', 'them'), (3, 59, 'them', 'me'), (5, 36, 'me', 'them')])
+        self.assertEqual([p.get('likely_closed') for p in h['pauses']], [None, None, True])
+        self.assertEqual(h['last']['days_ago'], 3)
+        self.assertNotIn('older_unchecked', h)
+        self.assertNotIn('more_before', h)
+
+    def test_promises_of_both_sides_carry_their_date_and_words(self):
+        self.talk(11, Msg(1, 'Пришлю договор завтра', ago=20 * self.DAY), Msg(2, 'Познакомлю, напишу ей', out=True, ago=19 * self.DAY),
+                  Msg(3, 'Хорошо', ago=18 * self.DAY))
+        got = self.brief(limit=1)['promises']
+        self.assertEqual([(p['id'], p['from'], p['overdue']) for p in got], [(1, 'them', True), (2, 'me', True)])
+        self.assertEqual(got[1]['text'], 'Познакомлю, напишу ей')
+        self.assertTrue(got[0]['date'] < got[0]['due'])
+
+    def test_a_question_is_open_until_he_wrote_something_after_it(self):
+        self.talk(11,
+                  Msg(1, 'Сколько стоит?', ago=60 * self.DAY), Msg(2, 'Сто', out=True, ago=59.9 * self.DAY),  # answered
+                  Msg(3, 'А познакомишь с Борисом?', ago=50 * self.DAY),
+                  Msg(4, 'Привет!', out=True, ago=49.9 * self.DAY), Msg(5, 'Прости, закрутился', out=True, ago=49.8 * self.DAY),
+                  Msg(6, 'Вот смета', out=True, ago=30 * self.DAY),
+                  Msg(7, 'Смотри https://example.com/?q=1', ago=20 * self.DAY),  # a link asks nothing
+                  Msg(8, 'Подскажи адрес', ago=2 * self.DAY))
+        p = self.brief()
+        self.assertEqual([(q['id'], q.get('my_next', {}).get('id')) for q in p['open_questions']], [(3, 6), (8, None)])
+        self.assertEqual([a['id'] for a in p['my_apologies']], [5])
+
+    def test_a_question_he_replied_to_is_not_open(self):
+        answer = Msg(3, 'Да', out=True, ago=10 * self.DAY)
+        answer.reply_to = Reply(1)
+        self.talk(11, Msg(1, 'Придёшь?', ago=30 * self.DAY), answer)
+        self.assertNotIn('open_questions', self.brief())
+
+    def test_files_come_from_the_whole_chat(self):
+        self.talk(11, Msg(1, '', ago=800 * self.DAY, media=pdf('CV.pdf')), Msg(2, '', out=True, ago=5 * self.DAY, media=pdf('Offer.pdf')),
+                  Msg(3, 'Спасибо', ago=4 * self.DAY))
+        p = self.brief(limit=1)
+        self.assertEqual([(f['id'], f['from'], f['media']) for f in p['files']],
+                         [(1, 'them', 'document: CV.pdf'), (2, 'me', 'document: Offer.pdf')])
+        self.assertEqual(p['history']['first']['id'], 2)  # the look itself keeps to a year
+        self.assertEqual(p['history']['more_before'], 2)
+
+    def test_files_telegram_did_not_give_are_said(self):
+        self.talk(11, Msg(1, '', ago=5 * self.DAY, media=pdf('CV.pdf')))
+        self.tg.documents_fail = RPCError('SEARCH_QUERY_EMPTY')
+        p = self.brief()
+        self.assertEqual((p['files_unchecked'], p['files'][0]['id']), (True, 1))
+
+    def test_what_is_past_a_list_is_counted(self):
+        most = inbox.BRIEF_LISTED
+        self.talk(11, *(Msg(i, 'Когда пришлёшь?', ago=(60 - i) * self.DAY, media=pdf()) for i in range(1, 2 * most + 4)))
+        p = self.brief()
+        self.assertEqual((len(p['open_questions']), len(p['files'])), (most, 2 * most))
+        self.assertEqual(p['left_out'], {'open_questions': most + 3, 'files': 3})
+        self.assertEqual(p['open_questions'][-1]['id'], 2 * most + 3)  # the newest stay
+
+    def test_voices_are_counted_as_not_heard(self):
+        self.talk(11, Voice(1), Msg(2, 'Послушай'))
+        self.assertEqual(self.brief()['spoken_unchecked'], 1)
+
+    def test_a_withheld_message_is_no_candidate(self):
+        self.talk(11, Msg(1, 'Пришлю завтра, ок?', fwd=Fwd(PeerUser(93372553))),
+                  Msg(2, '', fwd=Fwd(PeerUser(93372553)), media=pdf('secret.pdf')), Msg(3, 'вот'))
+        p = self.brief()
+        for key in ('promises', 'open_questions', 'files'):
+            self.assertNotIn(key, p)
+        self.assertNotIn('secret', json.dumps(p, ensure_ascii=False))
+
+    def test_the_look_stops_at_its_pages_and_says_so(self):
+        self.long_talk(inbox.HISTORY_MAX * inbox.BRIEF_PAGES + 50)
+        h = self.brief()['history']
+        self.assertEqual(len(self.tg.history_calls), inbox.BRIEF_PAGES)
+        self.assertEqual((h['looked_at'], h['older_unchecked']), (inbox.HISTORY_MAX * inbox.BRIEF_PAGES, True))
+        self.assertEqual(h['more_before'], h['first']['id'])
+
+    def test_a_year_that_was_reached_is_not_unchecked(self):
+        self.talk(11, *(Msg(i, 'x', out=i % 2 == 0, ago=(702 - 5 * i) * self.DAY) for i in range(1, 131)))
+        h = self.brief()['history']
+        self.assertEqual(len(self.tg.history_calls), 1)  # a hundred messages went past the year
+        self.assertNotIn('older_unchecked', h)
+        self.assertEqual((h['first']['id'], h['more_before']), (68, 68))
+
+    def test_the_start_of_the_matter_the_page_opens_in(self):
+        self.talk(11, Msg(1, 'Старое', ago=90 * self.DAY), *(Msg(10 + i, f'дело {i}', out=i % 2 == 0, ago=(30 - i / 10) * self.DAY) for i in range(12)),
+                  Msg(40, 'Ну что?', ago=self.DAY))
+        p = self.brief(limit=3)
+        self.assertEqual([m['id'] for m in p['messages']], [20, 21, 40])
+        self.assertEqual(([m['id'] for m in p['topic']['messages']], p['topic']['not_shown']), ([10, 11, 12, 13, 14], 5))
+        self.assertNotIn('start_unchecked', p['topic'])
+        self.long_talk(inbox.HISTORY_MAX * inbox.BRIEF_PAGES + 50)
+        self.assertTrue(self.brief()['topic']['start_unchecked'])
+
+    def test_scheduled_texts_are_asked_from_telegram(self):
+        self.talk(11, Msg(105, 'Когда будет готово?'))
+        self.tg.scheduled = [(11, 'Готово', NOW + self.DAY)]  # scheduled by hand: the journal knows nothing of it
+        self.assertEqual(self.brief()['scheduled'][0]['text'], 'Готово')
+        self.tg.scheduled_fails = RPCError('CHAT_INVALID')
+        self.assertTrue(self.brief()['scheduled_unchecked'])
+
+    def test_a_reply_goes_after_a_brief_that_showed_all_that_is_new(self):
+        self.talk(11, Msg(104, 'Да', out=True), Msg(105, 'Когда будет готово?'))
+        self.assertEqual(self.brief(limit=1)['seen_up_to'], 105)
+        done = self.journal()[-1]
+        self.assertEqual((done['seen'], done['n']), ({'11': [105, 105, 1, 0]}, 1))
+        self.assertEqual(self.payload('send_replies', replies=[
+            {'chat': 11, 'text': 'В пятницу', 'seen_up_to': 105}])['sent'][0]['message_id'], 9001)
+
+    def test_the_page_grows_to_take_in_all_that_is_new(self):
+        self.talk(11, Msg(90, 'Напишу', out=True), *(Msg(100 + i, f'и ещё {i}') for i in range(20)))
+        p = self.brief(limit=2)
+        self.assertEqual((len(p['messages']), p['seen_up_to']), (20, 119))
+        self.assertNotIn('new_not_shown', p)
+
+    def test_a_brief_that_shows_part_of_what_is_new_opens_no_send(self):
+        self.talk(11, Msg(90, 'Напишу', out=True), *(Msg(100 + i, f'и ещё {i}') for i in range(inbox.BATCH_HISTORY + 7)))
+        p = self.brief()
+        self.assertEqual((len(p['messages']), p['new_not_shown']), (inbox.BATCH_HISTORY, 7))
+        self.assertNotIn('seen_up_to', p)
+        self.assertNotIn('seen', self.journal()[-1])
+        self.assertIn('has not shown its messages', self.error('send_replies', replies=[
+            {'chat': 11, 'text': 'В пятницу', 'seen_up_to': p['messages'][-1]['id']}]))
+        self.assertEqual(self.tg.sent, [])
+
+    def test_unread_ones_past_the_size_or_cut_open_no_send(self):
+        self.talk(11, *(Msg(100 + i, 'ю' * 3000) for i in range(8)))
+        p = self.brief()
+        self.assertEqual(p['new_not_shown'], 8 - len(p['messages']))
+        self.talk(11, Msg(300, 'ю' * (inbox.BRIEF_CHARS + 500)))
+        p = self.brief()
+        self.assertTrue(p['messages'][0]['cut'] and p['new_not_shown'] == 1)
+        self.assertNotIn('seen_up_to', p)
+
+    def test_unread_ones_before_all_that_was_looked_at_open_no_send(self):
+        count = inbox.HISTORY_MAX * inbox.BRIEF_PAGES + 50
+        d = self.talk(11, *(Msg(1000 + i, 'x', out=i > 20, ago=dt.timedelta(minutes=count - i)) for i in range(count)))
+        d.dialog.read_inbox_max_id, d.dialog.unread_count = 1005, 15
+        self.assertNotIn('seen_up_to', self.brief())
+        d.dialog.read_inbox_max_id, d.dialog.unread_count = 1020, 0
+        self.assertIn('seen_up_to', self.brief())
+
+    def test_a_pause_telegram_asks_for_keeps_who_is_done(self):
+        self.talk(11, Msg(105, 'Когда будет готово?'))
+        self.talk(12, Msg(201, 'Здравствуйте'))
+        self.tg.history_fails[12] = FloodWaitError('FLOOD_WAIT_X')
+        p = self.payload('brief_people', chats=[11, 12, 13])
+        self.assertEqual(([c['chat'] for c in p['chats']], p['not_read'], p['wait_seconds']), ([11], [12, 13], 30))
+        self.assertEqual(list(self.journal()[-1]['seen']), ['11'])
+        self.assertEqual([c[0] for c in self.tg.history_calls], [11, 12])  # nothing more was asked
+        self.tg.histories[11] = [Msg(105, 'Когда будет готово?')]
+        with mock.patch.object(inbox.traceback, 'print_exc'):
+            self.assertTrue(self.call('brief_people', chats=[12, 11])['isError'])  # nobody done: the call fails
+
+    def test_one_person_telegram_refuses_does_not_lose_the_others(self):
+        self.talk(11, Msg(105, 'Когда будет готово?'))
+        self.tg.history_fails[12] = RPCError('PEER_ID_INVALID')
+        got = self.payload('brief_people', chats=[12, 11])['chats']
+        self.assertEqual((got[0]['error'], got[1]['chat']), ('PEER_ID_INVALID', 11))
+
+    def test_a_full_answer_and_a_late_hour_leave_the_rest_for_the_next_call(self):
+        for chat, last in ((11, 105), (12, 201), (13, 301)):
+            self.talk(chat, Msg(last, 'ю' * 500))
+        with mock.patch.object(inbox, 'BATCH_CHARS', 1500):
+            p = self.payload('brief_people', chats=[11, 12, 13])
+        self.assertEqual((len(p['chats']), p['not_read']), (1, [12, 13]))
+        self.assertEqual(list(self.journal()[-1]['seen']), ['11'])  # not shown: no receipt
+        with mock.patch.object(inbox, 'BRIEF_SECONDS', -1):
+            self.assertEqual(self.payload('brief_people', chats=[11, 12])['not_read'], [12])
+
+    def test_no_more_people_than_the_limit(self):
+        self.assertIn('1 to 5 chats', self.error('brief_people', chats=list(range(1, 7))))
+
+    def test_an_empty_chat_is_no_crash(self):
+        self.tg.histories[11] = []
+        self.assertEqual(self.brief()['messages'], [])
+
+    def test_the_journal_holds_no_words_of_a_brief(self):
+        self.talk(11, Msg(105, 'Пришлю завтра, познакомишь?', media=pdf('CV.pdf')))
+        self.brief()
+        line = json.dumps(self.journal(), ensure_ascii=False)
+        for word in ('Анна', 'anna', 'Пришлю', 'CV', 'завтра'):
+            self.assertNotIn(word, line)
+
+
 class Birthdays(Base):
     """Whose birthday is today: one request for all contacts in waiting_for_reply, the person's own in lookup_person."""
 
@@ -3093,7 +3356,7 @@ class Protocol(Base):
         writes = {'send_replies', 'mark_read', 'transcribe', 'edit_folder', 'fix_sent', 'archive_chats', 'mute_chats',
                   'leave_chats', 'rename_contacts', 'hide_stories', 'delete_saved'}
         self.assertEqual(set(tools), writes | {'list_chats', 'overview_chats', 'waiting_for_reply', 'read_chat',
-                                               'search_messages', 'lookup_person', 'get_media', 'list_folders',
+                                               'search_messages', 'lookup_person', 'brief_people', 'get_media', 'list_folders',
                                                'read_chats', 'list_stories', 'read_saved', 'queued_changes'})
         self.assertEqual({n for n, t in inbox.TOOLS.items() if t['writes']}, writes)  # Telegram writes: behind permissions.ask
         not_read_only = {n for n, t in tools.items() if not t['annotations']['readOnlyHint']}
@@ -5994,7 +6257,8 @@ class Doctor(Base):
 class Limits(Base):
     def test_the_instructions_fit_what_claude_code_keeps(self):
         self.assertLessEqual(len(inbox.INSTRUCTIONS), inbox.INSTRUCTIONS_MAX)
-        for word in ('stale_context', 'outcome unknown', 'scan_limit_reached', 'not_looked_at', 'not_read', 'truncated'):
+        for word in ('stale_context', 'outcome unknown', 'scan_limit_reached', 'not_looked_at', 'not_read', 'truncated',
+                     'brief_people', 'left_out', 'new_not_shown', '*_unchecked'):
             self.assertIn(word, inbox.INSTRUCTIONS, word)
 
     def test_the_note_names_every_field_other_people_wrote(self):
@@ -6279,6 +6543,8 @@ class Docs(unittest.TestCase):
                      'answered_elsewhere', 'greeted_today', 'likely_closed', 'unsolicited', 'bot_mention', 'namesakes',
                      'my_last_unchecked', 'folder_unchecked', 'chats_unchecked', 'muted_unchecked', 'closed_skipped', 'left_for_next_call', 'not_done',
                      'muted_by_default', 'never_wrote', 'scan_limit_in', 'stopped_by', 'closed_chats', 'invite_only',
+                     'left_out', 'older_unchecked', 'new_not_shown', 'spoken_unchecked', 'files_unchecked', 'scheduled_unchecked',
+                     'start_unchecked', 'namesakes_unchecked', 'wait_seconds',
                      'masked', 'withheld', 'already_gone', 'failed', 'wait_until', 'expired', 'replaced', 'not_running'):
             self.assertIn(f"'{flag}'", code, flag)
             self.assertIn(flag, self.read('agents/tg-triage.md') + self.read('docs/TOOLS.md') + self.read('docs/SAFETY.md'), flag)
@@ -6695,6 +6961,25 @@ class RealTelethon(unittest.TestCase):
             self.assertFalse(asyncio.run(inbox.signed_in(Client(gone))), gone)
         with self.assertRaises(errors.FloodWaitError):  # a wait is not a sign-out
             asyncio.run(inbox.signed_in(Client(errors.FloodWaitError(request=None, capture=300))))
+
+    def test_the_documents_of_a_chat_are_one_search_and_a_read(self):
+        from telethon import TelegramClient, types
+        from telethon.sessions import MemorySession
+        requests = []
+
+        class Client(TelegramClient):
+            async def __call__(self, request, ordered=False, flood_sleep_threshold=None):
+                inbox.check_request(request, writes=False)  # a read: no writing() around it
+                requests.append(request)
+                return types.messages.MessagesSlice(count=7, messages=[
+                    types.Message(id=9, peer_id=types.PeerUser(11), date=NOW, message='')], topics=[], chats=[], users=[])
+
+        async def look():
+            return await inbox.Telegram(Client(MemorySession(), 1, 'x')).documents(types.InputPeerUser(11, 1), 1)
+        got, _entities, total = asyncio.run(look())
+        self.assertEqual(([m.id for m in got], total), ([9], 7))
+        self.assertEqual([inbox.request_name(r) for r in requests], ['messages.SearchRequest'])
+        self.assertIsInstance(requests[0].filter, types.InputMessagesFilterDocument)
 
     def test_the_scheduled_list_is_one_read_request(self):
         from telethon import types

@@ -4483,18 +4483,72 @@ class Queue(Flow):
         self.assertIn(('leave', CLUB_ID), self.tg.flow)  # nobody holds it any more
 
     def test_a_real_call_holds_until_it_ends(self):
-        self.leaving()
+        """Also in a list that comes later, with no queue at all when the call began."""
         seen = []
+        both = [CLUB_ID, SECRET_ID]
 
         async def connect(work):
-            with inbox.queue_file() as jobs:
-                seen.append(inbox.held_now(jobs[0]))
+            seen.append((inbox.held_now('leave_chats', both), inbox.held_now('archive_chats', both)))
             return await work(self.tg)
         asyncio.run(inbox.call_tool('mute_chats', {'chats': [4242, CLUB_ID], 'mute': True}, connect))  # refused
-        with inbox.queue_file() as jobs:
-            self.assertEqual((seen, jobs[0]['held'], len(jobs[0]['chats'])), ([{CLUB_ID}], {}, 2))
-            jobs[0]['held']['killed'] = {'chats': [CLUB_ID], 'until': time.time() - 1}
-            self.assertEqual(inbox.held_now(jobs[0]), set())
+        self.assertEqual((seen, inbox.held_marks(), inbox.queue_path().exists()), ([({CLUB_ID}, set())], {}, False))
+        self.assertEqual(inbox.held_path().stat().st_mode & 0o777, 0o600)
+        with inbox.holding('mute_chats', {'chats': [CLUB_ID]}):
+            self.leaving()
+            self.work()
+        self.assertEqual((self.tg.flow, self.lists()[0]['left']), ([('leave', SECRET_ID)], 1))
+        inbox.replace_file(inbox.held_path(), json.dumps(
+            {'killed': {'lists': ['leave_chats'], 'chats': None, 'until': time.time() - 1}}))
+        self.assertEqual(inbox.held_now('leave_chats', both), set())
+        inbox.replace_file(inbox.held_path(), '[')
+        self.assertIn('cannot be read', self.error('mute_chats', chats=[CLUB_ID], mute=True))
+
+    def test_a_chat_called_off_before_the_plan_does_not_lower_the_count(self):
+        self.leaving()
+
+        async def connect(work):
+            with inbox.holding('mute_chats', {'chats': [CLUB_ID]}):
+                return await work(self.tg)
+        self.work(connect=connect)
+        self.assertEqual(self.tg.flow, [('leave', SECRET_ID)])
+        self.assertEqual(inbox.planned_last_hour('leave_chats'), 1)
+
+    def test_a_chat_is_looked_at_again_right_before_it_is_left(self):
+        self.leaving()
+        leave = self.tg.leave
+
+        async def and_hand_over(*a, **k):
+            await leave(*a, **k)
+            SECRET.creator = CLUB.creator = True
+        with mock.patch.object(SECRET, 'creator', False, create=True), mock.patch.object(CLUB, 'creator', False, create=True), \
+                mock.patch.object(self.tg, 'leave', and_hand_over):
+            self.work()
+        got = self.lists()[0]
+        self.assertEqual((len(self.tg.flow), got['done'], got['left'], len(got['refused'])), (1, 1, 0, 1))
+        self.assertIn('created by the owner', got['refused'][0]['error'])
+
+    def test_an_approval_that_ran_out_stops_a_run_too(self):
+        self.leaving()
+        later = time.time() + inbox.QUEUE_HOURS * 3600 + 60
+
+        async def connect(work):
+            with mock.patch.object(inbox.time, 'time', return_value=later):
+                return await work(self.tg)
+        self.work(connect=connect)
+        self.assertEqual(self.tg.flow, [])
+
+    def test_an_outcome_nobody_saw_is_a_failed_run(self):
+        self.payload('archive_chats', chats=[11], archive=True, queue=True)
+        self.tg.flow_fails[11] = ConnectionError('lost')
+        self.assertEqual(self.work(scheduled=False)[0], inbox.ERROR)
+        self.assertEqual((self.lists()[0]['unknown'], self.lists()[0]['left']), ([11], 0))
+
+    def test_a_folder_is_not_saved_when_the_queue_cannot_be_changed(self):
+        self.leaving()
+        self.tg.filters.append(DialogFilter('Новая', id=5, contacts=True))
+        with mock.patch.object(inbox, 'unqueue', side_effect=inbox.Fail(inbox.ERROR, 'no queue')):
+            self.assertIn('no queue', self.error('edit_folder', folder='Новая', add=[CLUB_ID]))
+        self.assertEqual(self.tg.saved_folders, [])
 
     def test_a_chat_he_decides_to_keep_is_not_left(self):
         for tool, args in (('archive_chats', {'chats': [CLUB_ID], 'archive': True}), ('mute_chats', {'chats': [CLUB_ID], 'mute': True}),

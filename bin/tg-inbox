@@ -2118,10 +2118,9 @@ async def change_chats(ctx: Ctx, tool: str, targets: list[tuple], needed, act, w
             item['result'] = word
     finally:
         if todo:  # what became of the plan, by chat id: no names, no texts
-            by = {}
-            for item in results:
+            by, begun = {}, {t[1] for t in todo}  # a chat called off before the intent is not in the plan
+            for item in (i for i in results if i['chat'] in begun):
                 by.setdefault(item.get('result', 'unknown'), []).append(item['chat'])  # cut off mid-request: unknown
-            by.pop('unchanged', None)
             if whole == 'unknown' and not results:  # cut off inside the one request
                 by = {'unknown': [t[1] for t in todo]}
             audit_quietly({'tool': tool, 'phase': 'applied', **by, **({'wait_until': until} if until else {})})
@@ -2402,6 +2401,17 @@ async def t_leave_chats(ctx: Ctx, chats: list, invite_only: list | None = None, 
                 raise Fail(REFUSED, why)
 
     async def act(t):
+        if ctx.queued is not None:  # approved hours ago, and the leaves before this one took their time: look again
+            try:
+                _dialog, _top, entity, _ = await ctx.tg.peer_dialog(t[0])
+            except Exception as e:  # nothing was sent yet: never an unknown outcome
+                if isinstance(e, Fail) or (stops_the_call(e) and not_applied(e)):
+                    raise
+                raise Fail(ERROR, f'the chat could not be looked at again ({telegram_code(e)}): not left') from None
+            shut = closed(entity, ctx.me, ctx.config)
+            why = f'chat {t[1]} is never shown ({shut})' if shut else why_not_leave(t[1], entity, None, no_return)
+            if why:
+                raise Fail(REFUSED, why)
         with ctx.tg.leaving(t[1]):
             await ctx.tg.leave(t[0])
 
@@ -2443,6 +2453,14 @@ def locked(name: str, wait: bool = True):
         os.close(fd)  # and the lock with it
 
 
+def replace_file(path: Path, text: str) -> None:
+    fresh = path.with_suffix('.new')
+    fd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write(text)
+    os.replace(fresh, path)
+
+
 @contextlib.contextmanager
 def queue_file():
     """The lists, to be read and changed in place; written back whole. One that cannot be read is
@@ -2472,11 +2490,7 @@ def queue_file():
         jobs[:] = [j for j in jobs if not j['ended'] or now - j['ended'] < QUEUE_KEEP]
         after = json.dumps(jobs)
         if after != text:
-            fresh = path.with_suffix('.new')
-            fd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, 'w') as f:
-                f.write(after)
-            os.replace(fresh, path)
+            replace_file(path, after)
 
 
 # what a tool says about a chat, and the waiting lists that say otherwise about it
@@ -2503,45 +2517,60 @@ def unqueue(tool: str, chats: set[int]) -> int:
     return len(gone)
 
 
+def held_path() -> Path:
+    return audit_path().parent / 'queue-held.json'
+
+
+def held_marks() -> dict:
+    """The calls that are deciding about chats now: {mark: {'lists': tools, 'chats': ids or None for all, 'until'}}.
+    Read without the lock: the file is only ever replaced whole."""
+    try:
+        marks = json.loads(held_path().read_text('utf8'))
+        return {m: h for m, h in marks.items() if h['until'] > time.time()}
+    except FileNotFoundError:
+        return {}
+    except (ValueError, LookupError, TypeError, AttributeError):
+        raise Fail(ERROR, f'{held_path()} cannot be read: delete it, and nothing else is lost') from None
+
+
 @contextlib.contextmanager
 def holding(tool: str, args: dict):
-    """While a call waits for the session and works, no run of the queue comes to the chats it names: he
-    is deciding about them. They stay in their list; the call takes them out of it (unqueue), or is
-    refused and leaves them there. A chat named by @username is not known by id here: then every
-    chat of those lists is held. A mark left by a killed process ends by itself."""
+    """While a call waits for the session and works, no run of the queue comes to the chats it names, in
+    whichever list they are or get into meanwhile: he is deciding about them. The call takes them out of
+    the lists (unqueue), or is refused and leaves them there. A chat named by @username is not known by id
+    here: then every chat of those lists is held. A mark left by a killed process ends by itself."""
     named = args.get('add' if tool == 'edit_folder' else 'chats') or []
-    if tool not in OVERRULES or not named or not queue_path().exists():
+    if tool not in OVERRULES or not named:
         yield
         return
-    everything = not all(isinstance(c, int) for c in named)
     mark = f'{os.getpid()}-{time.monotonic_ns()}'
-    with queue_file() as jobs:
-        for j in jobs:
-            if j['tool'] in OVERRULES[tool]:
-                waiting = {*j['chats'], *j['taken']}
-                chats = sorted(waiting if everything else waiting & set(named))
-                if chats:
-                    j['held'][mark] = {'chats': chats, 'until': int(time.time()) + HOLD_SECONDS}
+    with locked('queue.lock'):
+        replace_file(held_path(), json.dumps({**held_marks(), mark: {
+            'lists': OVERRULES[tool], 'chats': named if all(isinstance(c, int) for c in named) else None,
+            'until': int(time.time()) + HOLD_SECONDS}}))
     try:
         yield
     finally:
-        with contextlib.suppress(Fail, OSError), queue_file() as jobs:
-            for j in jobs:
-                j['held'].pop(mark, None)
+        with contextlib.suppress(Fail, OSError), locked('queue.lock'):
+            replace_file(held_path(), json.dumps({m: h for m, h in held_marks().items() if m != mark}))
 
 
-def held_now(job: dict) -> set[int]:
-    return {c for h in job['held'].values() if h['until'] > time.time() for c in h['chats']}
+def held_now(tool: str, chats) -> set[int]:
+    """Which of these chats of a list of `tool` some call is deciding about."""
+    marks = [h for h in held_marks().values() if tool in h['lists']]
+    return {c for c in chats if any(h['chats'] is None or c in h['chats'] for h in marks)}
 
 
 def called_off(run: dict | None, chats: set[int]) -> set[int]:
-    """Which of these the owner has cancelled or decided otherwise since the run took them, or is
-    about to: a call that names them waits its turn."""
+    """Which of these a run must not touch any more: the owner has cancelled them or decided otherwise since
+    the run took them, a call that names them waits its turn, or his approval has run out."""
     if run is None or not chats:
         return set()
     with queue_file() as jobs:
         job = next((j for j in jobs if j['id'] == run['list']), None)
-        return set(chats) if job is None or job.get('stop') else chats & (set(job['dropped']) | held_now(job))
+        if job is None or job.get('stop') or time.time() - job['added'] > QUEUE_HOURS * 3600:
+            return set(chats)
+        return chats & set(job['dropped']) | held_now(job['tool'], chats)
 
 
 async def put_into_queue(ctx: Ctx, tool: str, chats: list, needed, why_not, args: dict) -> dict:
@@ -2578,7 +2607,7 @@ async def put_into_queue(ctx: Ctx, tool: str, chats: list, needed, why_not, args
     with queue_file() as jobs:
         ahead = sum(len(j['chats']) for j in jobs if j['tool'] == tool)
         jobs.append({'id': max((j['id'] for j in jobs), default=0) + 1, 'tool': tool, 'args': args, 'account': ctx.me,
-                     'added': now, 'chats': todo, 'taken': [], 'dropped': [], 'held': {}, 'done': 0, 'unchanged': 0, 'refused': {}, 'unknown': [],
+                     'added': now, 'chats': todo, 'taken': [], 'dropped': [], 'done': 0, 'unchanged': 0, 'refused': {}, 'unknown': [],
                      'expired': [], 'replaced': 0, 'cancelled': 0, 'ended': 0})
         out['list'] = jobs[-1]['id']
     per_hour = queue_size(tool)[1]
@@ -4001,18 +4030,17 @@ async def t_edit_folder(ctx: Ctx, folder, add: list | None = None, remove: list 
             removed.append(cid)
     result = {'folder': fid, 'title': title, 'created': base is None, 'added': added, 'removed': removed,
               **({'unchanged': unchanged} if unchanged else {})}
-
-    def keep(answer: dict) -> dict:
-        """A chat he puts into a folder is a chat he keeps, also when it already was there."""
-        unqueued = unqueue('edit_folder', {cid for cid, (_peer, _entity, what) in changes.items() if what == 'add'})
-        return {**answer, **({'taken_out_of_queue': unqueued} if unqueued else {})}
-
-    if not added and not removed:
-        result['note'] = 'nothing changed: the chats already were (or were not) in the folder'
-        return keep(result)
-    if not pinned and not include and not any(getattr(base, flag, False) for flag in RULE_FLAGS[:5]):
+    if (added or removed) and not pinned and not include and not any(getattr(base, flag, False) for flag in RULE_FLAGS[:5]):
         raise Fail(REFUSED, f'«{title}» would be empty, and tg-inbox does not delete folders: '
                             'the owner deletes it in Telegram')
+    # a chat he puts into a folder is a chat he keeps, also when it already was there; before the request, so
+    # that a folder is never saved while the list to leave still has its chats
+    unqueued = unqueue('edit_folder', {cid for cid, (_peer, _entity, what) in changes.items() if what == 'add'})
+    if unqueued:
+        result['taken_out_of_queue'] = unqueued
+    if not added and not removed:
+        result['note'] = 'nothing changed: the chats already were (or were not) in the folder'
+        return result
     audit({'tool': 'edit_folder', 'phase': 'intent', 'folder': fid, 'create': base is None,
            'add': added, 'remove': removed})
     try:
@@ -4027,7 +4055,7 @@ async def t_edit_folder(ctx: Ctx, folder, add: list | None = None, remove: list 
             raise Fail(REFUSED, f'«{title}» would hold more chats than Telegram allows (100, 200 with Premium)') from None
         raise
     result['chats_named'] = len(pinned) + len(include)
-    return keep(result)
+    return result
 
 
 async def t_lookup_person(ctx: Ctx, chat) -> dict:
@@ -5629,11 +5657,11 @@ async def work_queue(scheduled: bool = False, connect=None) -> int:
         for tool in QUEUE_TOOLS:
             size, per_hour = queue_size(tool)
             with queue_file() as jobs:
-                job = next((j for j in jobs if j['tool'] == tool and set(j['chats']) - held_now(j)), None)
+                job = next((j for j in jobs if j['tool'] == tool and set(j['chats']) - held_now(tool, j['chats'])), None)
                 room = 0 if job is None or wait_until(tool) else min(size, per_hour - planned_last_hour(tool))
                 if room <= 0:
                     continue
-                held = held_now(job)
+                held = held_now(tool, job['chats'])
                 taken = [c for c in job['chats'] if c not in held][:room]
                 job['chats'] = [c for c in job['chats'] if c not in taken]
                 job['taken'] = taken
@@ -5644,8 +5672,8 @@ async def work_queue(scheduled: bool = False, connect=None) -> int:
             text = answer['content'][0]['text']
             p = {} if answer['isError'] else json.loads(text)['payload']
             if answer['isError']:
-                bad = True
                 print(f'{at}queue: {tool}: {error_for_journal(text)}', file=sys.stderr)
+            bad = bad or answer['isError'] or bool(p.get('unknown') or p.get('stopped_by'))
             with queue_file() as jobs:
                 job = next(j for j in jobs if j['id'] == number)
                 settle(job, p, run)

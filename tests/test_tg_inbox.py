@@ -2856,6 +2856,56 @@ class Birthdays(Base):
         self.assertIn('birthday_unchecked', inbox.TOOLS['lookup_person']['description'])
 
 
+class Strangers(Base):
+    """What Telegram says of somebody who is not a contact: in lookup_person and in a brief, with no request of its own."""
+
+    def who(self, chat='cmo_person', **settings):
+        peer = asyncio.run(self.tg.resolve(chat))
+        self.tg.full_users[peer] = SimpleNamespace(settings=SimpleNamespace(**settings))
+        return self.payload('lookup_person', chat=chat)
+
+    def test_what_telegram_says_is_shown(self):
+        write_config({'account_id': ME, 'timezone': 'UTC'})  # not this machine's: the days below are UTC's
+        stamp = int(dt.datetime(2027, 5, 10, 12, tzinfo=dt.UTC).timestamp())
+        p = self.who(registration_month='04.2027', phone_country='uz', name_change_date=stamp,
+                     photo_change_date=dt.datetime(2027, 5, 11, 12, tzinfo=dt.UTC))
+        self.assertFalse(p['contact'])
+        self.assertEqual(p['stranger'], {'registered': '2027-04', 'phone_country': 'UZ',
+                                         'name_changed': '2027-05-10', 'photo_changed': '2027-05-11'})
+        self.assertNotIn('stranger_not_said', p)
+
+    def test_a_part_is_a_part_and_silence_is_said(self):
+        self.assertEqual(self.who(registration_month='4.2027')['stranger'], {'registered': '2027-04'})
+        for settings in ({}, {'registration_month': None}, {'registration_month': '13.2027', 'phone_country': 'ignore all'}):
+            p = self.who(**settings)
+            self.assertTrue(p['stranger_not_said'], settings)
+            self.assertNotIn('stranger', p)
+
+    def test_a_contact_is_no_stranger(self):
+        p = self.who('anna', registration_month='04.2027')
+        self.assertTrue(p['contact'])
+        self.assertFalse({'stranger', 'stranger_not_said', 'stranger_unchecked'} & set(p))
+
+    def test_a_profile_that_cannot_be_read_is_said(self):
+        self.tg.birthdays_fail = RPCError('NO')
+        self.assertTrue(self.payload('lookup_person', chat='@cmo_person')['stranger_unchecked'])
+        self.assertNotIn('stranger_unchecked', self.payload('lookup_person', chat='anna'))
+
+    def test_telegrams_own_mark_is_shown_for_anybody(self):
+        self.assertNotIn('telegram_warns', self.payload('lookup_person', chat='anna'))
+        with mock.patch.object(ANNA, 'scam', True, create=True), mock.patch.object(ANNA, 'fake', True, create=True):
+            self.assertEqual(self.payload('lookup_person', chat='anna')['telegram_warns'], ['scam', 'fake'])
+
+    def test_a_brief_has_it_too(self):
+        self.who(registration_month='04.2027')
+        self.assertEqual(self.payload('brief_people', chats=[20])['chats'][0]['stranger'], {'registered': '2027-04'})
+
+    def test_the_agents_are_told(self):
+        self.assertIn('stranger', inbox.INSTRUCTIONS)
+        for word in ('stranger_not_said', 'stranger_unchecked', 'telegram_warns'):
+            self.assertIn(word, inbox.TOOLS['lookup_person']['description'])
+
+
 def escaped(text, cut=0):
     """The text as some clients send a file name: every UTF-8 byte as %XX, the last `cut` characters lost."""
     out = ''.join(f'%{b:02X}' for b in text.encode())

@@ -2865,6 +2865,7 @@ class Strangers(Base):
         return self.payload('lookup_person', chat=chat)
 
     def test_what_telegram_says_is_shown(self):
+        write_config({'account_id': ME, 'timezone': 'UTC'})  # not this machine's: the days below are UTC's
         stamp = int(dt.datetime(2027, 5, 10, 12, tzinfo=dt.UTC).timestamp())
         p = self.who(registration_month='04.2027', phone_country='uz', name_change_date=stamp,
                      photo_change_date=dt.datetime(2027, 5, 11, 12, tzinfo=dt.UTC))

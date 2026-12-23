@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.17.0 — 2026-12-23
+
+Somebody new writes, and there is no history to go by: now you see what Telegram itself says of the account. On update: copy `agents/tg-triage.md` again if you use it. No new rule for `permissions.ask`, no new request to Telegram, nothing leaves for another service.
+
+- `lookup_person` and `brief_people`: of a person who is not a contact, `stranger` — the month the account was registered, the country of its phone number, when the name and the photo last changed. Telegram gives these only for some people, it seems while the chat still has its «not a contact» bar: look before you answer.
+- `stranger_not_said` when Telegram gave none of it, `stranger_unchecked` when the profile could not be read. Neither means the person is safe, and tg-inbox gives no verdict.
+- `telegram_warns` when Telegram marks an account, a bot too, as scam or fake.
+
 ## 1.16.0 — 2026-12-22
 
 A draft starts from the whole story, not from the last ten messages. On update: copy `agents/tg-triage.md` again if you use it. No new rule for `permissions.ask`: the new tool only reads.

@@ -133,7 +133,7 @@ import zoneinfo
 from pathlib import Path
 from typing import NamedTuple
 
-VERSION = '1.16.0'
+VERSION = '1.17.0'
 PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 
 DIALOG_SCAN = 500      # dialogs looked through per list
@@ -298,11 +298,11 @@ Triage: waiting_for_reply once, list_chats(unread_only) for the rest, then ONE r
 not_looked_at, not_read, left_out, truncated (search too), hidden_by, any *_unchecked: past those, never «nothing else». The
 archive (archived=true) only when asked, or to find a third person a reply depends on.
 
-Before drafting: brief_people (up to {BRIEF_PEOPLE}): a year of chat, what is owed, files, open questions. A person is
+Before drafting: brief_people (up to {BRIEF_PEOPLE}): a year of chat, what is owed. A person is
 their id, never a first name (namesakes): lookup_person. Flags:
 answered_elsewhere (in a shared group), greeted_today (no second hello),
 promise_overdue, they_promised (their move), scheduled_reply (a text waits), my_reaction,
-birthdays_today (greet).
+birthdays_today (greet), stranger (tell him).
 
 Answering: draft in his tone; invent no facts, dates or promises. Show every reply — the chat's name,
 contact or not, the full text, the time if scheduled — and write only after an explicit yes to exactly that.
@@ -4208,22 +4208,52 @@ async def t_lookup_person(ctx: Ctx, chat) -> dict:
            'common_groups': [{'chat': pid(c), 'name': display_name(c)} for c in common[:10]],
            'common_count': len(common), **({'common_more': True} if total > len(chats) else {}),
            **({'common_unchecked': len(unchecked)} if unchecked else {})}
+    warned = [mark for mark in ('scam', 'fake') if getattr(entity, mark, None)]
+    if warned:
+        out['telegram_warns'] = warned
     if kind == 'person':
-        out.update(await birthday_of(ctx, peer))
+        out.update(await profile_of(ctx, peer, out['contact']))
     return out
 
 
-async def birthday_of(ctx: Ctx, peer) -> dict:
-    """A person's birthday, when they show it to the owner, and whether it is today."""
+async def profile_of(ctx: Ctx, peer, contact: bool) -> dict:
+    """What one look at a person's profile gives: the birthday and, of somebody who is not a contact,
+    what Telegram says of a stranger."""
     try:
-        birthday = getattr(await ctx.tg.full_user(peer), 'birthday', None)
+        full = await ctx.tg.full_user(peer)
     except Fail:
         raise
     except Exception as e:
         if ctx.waits_stop and type(e).__name__ in FLOOD_WAITS:
             raise
-        print(f'tg-inbox: a birthday could not be read ({type(e).__name__})', file=sys.stderr)
-        return {'birthday_unchecked': True}
+        print(f'tg-inbox: a profile could not be read ({type(e).__name__})', file=sys.stderr)
+        return {'birthday_unchecked': True, **({} if contact else {'stranger_unchecked': True})}
+    return {**birthday_of(ctx, full), **({} if contact else stranger_signs(ctx, full))}
+
+
+def stranger_signs(ctx: Ctx, full) -> dict:
+    """What Telegram itself says of somebody who is not a contact: the month the account was registered,
+    the country of its number, when the name and the photo last changed. It says so while the chat still
+    has its «not a contact» bar, and not of everybody: silence is said too, it is no clean record."""
+    settings = getattr(full, 'settings', None)
+    signs = {}
+    month = re.fullmatch(r'(0?[1-9]|1[0-2])\.(\d{4})', getattr(settings, 'registration_month', None) or '')
+    if month:
+        signs['registered'] = f'{month[2]}-{int(month[1]):02}'
+    country = getattr(settings, 'phone_country', None)
+    if country and re.fullmatch(r'[A-Za-z]{2}', country):
+        signs['phone_country'] = country.upper()
+    for field, key in (('name_change_date', 'name_changed'), ('photo_change_date', 'photo_changed')):
+        stamp = getattr(settings, field, None)
+        if stamp:
+            when = stamp if isinstance(stamp, dt.datetime) else dt.datetime.fromtimestamp(stamp, dt.UTC)
+            signs[key] = local_day(when, ctx.tz).isoformat()
+    return {'stranger': signs} if signs else {'stranger_not_said': True}
+
+
+def birthday_of(ctx: Ctx, full) -> dict:
+    """A person's birthday, when they show it to the owner, and whether it is today."""
+    birthday = getattr(full, 'birthday', None)
     if birthday is None:
         return {}
     today = birthday_is(birthday, local_day(dt.datetime.now(dt.UTC), ctx.tz))
@@ -5296,6 +5326,11 @@ TOOLS = {
                        'the first 100; common_unchecked: groups left out because their archive state is unknown). '
                        'birthday: day, month and the year if given, when they show it to the owner; birthday_today; '
                        'birthday_unchecked: Telegram did not say. '
+                       'stranger, for somebody who is not a contact: what Telegram itself says — registered (the month of the '
+                       'account), phone_country, name_changed, photo_changed. Hints, not a verdict: tell the owner, before a reply, when '
+                       'the account is weeks old or its name or photo has just changed. stranger_not_said: Telegram gave none of '
+                       'these, stranger_unchecked: they could not be read; neither means the person is safe. telegram_warns: Telegram '
+                       'marks the account as scam or fake — no draft, tell the owner first. '
                        'Show the owner this before a first message to someone with no chat yet is approved.' + UNTRUSTED_FIELDS,
         'schema': {'chat': {'type': ['integer', 'string'], 'description': 'an @username or a user id'}},
         'args': {'chat': lambda v, n: _chat(v)},
@@ -5304,7 +5339,7 @@ TOOLS = {
         'run': t_brief_people, 'writes': False, 'required': ['chats'],
         'description': f'Before a draft: a brief on up to {BRIEF_PEOPLE} people, by chat id — in one call what lookup_person, '
                        'read_chats and older pages of read_chat give. Marks nothing read. Who they are, as in '
-                       'lookup_person, with namesakes of the main list. history: the last 12 months — first and last '
+                       'lookup_person (stranger, telegram_warns too), with namesakes of the main list. history: the last 12 months — first and last '
                        f'message, pauses over {PAUSE_DAYS} days and who was silent. By wording, so candidates to check: '
                        'promises of both sides, open_questions (theirs; my_next: his next message, the answer may be '
                        'there), my_apologies. files: documents sent in the whole chat — do not ask for one again. '

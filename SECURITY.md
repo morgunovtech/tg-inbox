@@ -44,6 +44,7 @@ tg-inbox itself talks to Telegram and to nothing else. What a tool returns — t
 - **A folder mute is a snapshot.** Telegram has no mute for a folder: `mute_chats` changes the chats the folder holds now. A chat that joins the folder later is not muted, and a chat muted this way stays muted after it leaves the folder.
 - **`my_last` is Telegram's search.** Whether you ever wrote in a chat is asked from Telegram's search of your own messages, for at most 60 chats a call; the rest are counted in `my_last_unchecked`, and `never_wrote` means the search found nothing.
 - **The journal is metadata.** Chat ids, message ids, counts and times say who you talk to and when, to anyone who can read the file (0600).
+- **The signs of a stranger are hints.** `stranger` repeats what Telegram says of an account that is not a contact. An old account can be bought or stolen, a new one can be honest, and Telegram says nothing of many: tg-inbox gives no verdict and asks no other service about the person.
 - **Promises and noise flags are wording, not understanding.** `promise_overdue`, `they_promised`, `likely_closed` are hints for triage; nothing is hidden or sent because of them unless you ask. The `open_questions` and `my_apologies` of `brief_people` are found the same way: a list without a question does not prove that none was asked.
 
 ## Reporting a vulnerability

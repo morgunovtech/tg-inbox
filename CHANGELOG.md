@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.18.0 — 2026-12-23
+
+Answer now, come back later: a chat can stay unread as a reminder to yourself. On update: add `mcp__tg-inbox__mark_unread` to `permissions.ask` (`tg-inbox doctor` names it while it is missing), and copy `agents/tg-triage.md` again if you use it.
+
+- `send_replies` takes `keep_unread: true` for a reply: the chat is marked read as before, then marked unread again. The answer says `marked_unread`; `false` means the reply went and the mark is not confirmed.
+- New tool `mark_unread`: up to 50 chats, 300 an hour, without a reply. A chat that is unread already is `unchanged`.
+- The mark is Telegram's own «Mark as unread»: only you see it, and what was read stays read for the sender. The allowlist lets it be set on one chat at a time, never taken off.
+
 ## 1.17.0 — 2026-12-23
 
 Somebody new writes, and there is no history to go by: now you see what Telegram itself says of the account. On update: copy `agents/tg-triage.md` again if you use it. No new rule for `permissions.ask`, no new request to Telegram, nothing leaves for another service.

@@ -21,7 +21,7 @@ The config is `~/.config/tg-inbox/config.json`. The [setup](../README.md#setup) 
 | `timezone` | your IANA time zone, such as `"Asia/Tashkent"`: «today», «tomorrow», «already said hello today» and a birthday are counted by your day, not by the machine's |
 | `saved_messages` | `true` opens your Saved Messages to `read_saved`, `delete_saved` and `get_media`: [Saved Messages](#saved-messages). Default `false` |
 | `media_max_mb` | the largest file `get_media` downloads, in megabytes, 1 to 250. Default 50. While a file downloads, other sessions that use the same Telegram login wait and give up after a minute: 74 MB took two and a half minutes here, and a download is stopped after ten |
-| `read_only` | `true` takes the eleven tools that write away: [read-only](#read-only) |
+| `read_only` | `true` takes the twelve tools that write away: [read-only](#read-only) |
 | `session_dir` | default `~/.local/state/tg-inbox`; another tool that keeps a Telethon session may share it, the lock file is shared too |
 
 The first run adds `account_id`, and later runs refuse a session of another account. A config that is not valid JSON, or holds a value of the wrong kind — a `null` too: leave the key out instead — stops every call with the key named: a half-understood list of closed chats closes nothing for sure.
@@ -82,7 +82,7 @@ After that Claude may pass `queue: true` to `archive_chats` and `leave_chats`, b
 
 ## Read-only
 
-`"read_only": true` in the config, or `TG_INBOX_READ_ONLY=1` in the server's environment, takes the eleven tools that write away: they are not listed and a call to one is refused, so nothing in Telegram can change — no message, no reaction, no read mark, no «listened» on a voice message, no chat archived, muted or left, no folder changed, no contact renamed, no stories hidden, no saved message deleted. Claude reads, triages, drafts and proposes; you send and tidy in Telegram yourself. Use it with an MCP client that does not ask before a tool call, or for the first days with a new setup. The variable closes only the server it is given to: a schedule set by `hide-stories on` goes on — `read_only` in the config stops it, and so does `hide-stories off`.
+`"read_only": true` in the config, or `TG_INBOX_READ_ONLY=1` in the server's environment, takes the twelve tools that write away: they are not listed and a call to one is refused, so nothing in Telegram can change — no message, no reaction, no read or unread mark, no «listened» on a voice message, no chat archived, muted or left, no folder changed, no contact renamed, no stories hidden, no saved message deleted. Claude reads, triages, drafts and proposes; you send and tidy in Telegram yourself. Use it with an MCP client that does not ask before a tool call, or for the first days with a new setup. The variable closes only the server it is given to: a schedule set by `hide-stories on` goes on — `read_only` in the config stops it, and so does `hide-stories off`.
 
 ```bash
 claude mcp remove --scope user tg-inbox

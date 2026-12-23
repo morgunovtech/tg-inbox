@@ -21,7 +21,7 @@
 - **Обещания не теряются.** Ваши просроченные и то, что обещали вам. Если хотите, напоминание придёт в «Избранное».
 - **Ответы готовятся по самой переписке.** Claude заметит, что вы уже ответили этому человеку в общей группе, что сегодня уже здоровались или что у вас два знакомых с одним именем. Перед черновиком он просмотрит переписку за последние 12 месяцев: что обещала каждая сторона, какие файлы присылали, какие вопросы, похоже, остались без ответа.
 - **Меньше шума.** Claude пройдёт по всем чатам, включая архив и каналы, и предложит, что убрать в архив, заглушить, покинуть или собрать в папку.
-- **Чтение незаметно.** Чтение ничего не отмечает прочитанным, поэтому отправитель не видит, что сообщение прочитали. Одобренный ответ или реакция отмечает чат прочитанным сразу, даже если текст отложен на потом.
+- **Чтение незаметно.** Чтение ничего не отмечает прочитанным, поэтому отправитель не видит, что сообщение прочитали. Одобренный ответ или реакция отмечает чат прочитанным сразу, даже если текст отложен на потом; если хотите к нему вернуться, попросите оставить чат непрочитанным.
 
 ## Что остаётся под вашим контролем
 
@@ -73,7 +73,7 @@ mkdir -p ~/.config/tg-inbox
    ```
    Затем сделайте так, чтобы Claude Code спрашивал перед каждым изменением. Добавьте это в `~/.claude/settings.json`, сохранив то, что там уже есть:
    ```json
-   {"permissions": {"ask": ["mcp__tg-inbox__send_replies", "mcp__tg-inbox__fix_sent", "mcp__tg-inbox__mark_read", "mcp__tg-inbox__transcribe", "mcp__tg-inbox__edit_folder", "mcp__tg-inbox__archive_chats", "mcp__tg-inbox__mute_chats", "mcp__tg-inbox__leave_chats", "mcp__tg-inbox__rename_contacts", "mcp__tg-inbox__hide_stories", "mcp__tg-inbox__delete_saved"]}}
+   {"permissions": {"ask": ["mcp__tg-inbox__send_replies", "mcp__tg-inbox__fix_sent", "mcp__tg-inbox__mark_read", "mcp__tg-inbox__mark_unread", "mcp__tg-inbox__transcribe", "mcp__tg-inbox__edit_folder", "mcp__tg-inbox__archive_chats", "mcp__tg-inbox__mute_chats", "mcp__tg-inbox__leave_chats", "mcp__tg-inbox__rename_contacts", "mcp__tg-inbox__hide_stories", "mcp__tg-inbox__delete_saved"]}}
    ```
 5. Проверьте установку. Команда работает без сети и называет, чего не хватает. Не проверяет она только подключение к Claude Code, его показывает `claude mcp list`.
    ```bash
@@ -111,7 +111,7 @@ uv run --no-project --python 3.12 --with telethon==1.46.0 --with morgunov-botkit
 | Сессия Telegram «tg-inbox» | Telegram → Настройки → Устройства; файл `telegram.session` в `session_dir` | `bin/tg-inbox logout` |
 | API-приложение | my.telegram.org/apps | удалить приложение там |
 | Подключение MCP | `~/.claude.json` | `claude mcp remove --scope user tg-inbox` |
-| Одиннадцать правил `permissions.ask` | `~/.claude/settings.json` или `$CLAUDE_CONFIG_DIR/settings.json`, если переменная задана | убрать одиннадцать строк из списка `permissions.ask`, сохранив правильный JSON (без запятой в конце) |
+| Двенадцать правил `permissions.ask` | `~/.claude/settings.json` или `$CLAUDE_CONFIG_DIR/settings.json`, если переменная задана | убрать двенадцать строк из списка `permissions.ask`, сохранив правильный JSON (без запятой в конце) |
 | Правило `permissions.allow` для `hide_stories`, если вы его добавили | тот же файл | убрать `mcp__tg-inbox__hide_stories` из списка `permissions.allow` |
 | Агент `tg-triage`, если вы его скопировали | `~/.claude/agents/tg-triage.md` | удалить файл |
 | Расписание `hide-stories`, если вы его включали | `~/Library/LaunchAgents/tech.morgunov.tg-inbox-stories.plist`, журнал `~/Library/Logs/tg-inbox-stories.log` | `bin/tg-inbox hide-stories off` (до `logout` и до удаления папки проекта), затем удалите журнал |

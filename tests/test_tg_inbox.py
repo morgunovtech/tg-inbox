@@ -290,6 +290,7 @@ class FakeTelegram:
         self.saved_list, self.clearable, self.cleared, self.clear_fails, self.undeletable = [], frozenset(), [], None, set()
         self.look_fails, self.saved_names, self.saved_empty = None, {}, set()
         self.birthday_list, self.birthday_calls, self.birthdays_fail = [], 0, None  # [(User, birthday)]
+        self.unread_marks, self.unread_refused = [], set()  # mark_unread; whom Telegram answers no, with no error
         self.document_calls, self.documents_fail, self.history_fails = [], None, {}
         self.common_calls = []
 
@@ -622,6 +623,15 @@ class FakeTelegram:
             raise RuntimeError('read failed')
         self.read_marks.append((peer, up_to))
 
+    async def mark_unread(self, peer):
+        assert self.writes, 'unread mark outside writing()'
+        if peer in self.unread_refused:
+            return False
+        self._flow('unread', peer)
+        self.unread_marks.append((peer, len(self.read_marks)))  # and how many read marks went before it
+        self._dialog(peer).dialog.unread_mark = True
+        return True
+
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -852,6 +862,20 @@ class Guard(unittest.TestCase):
             with self.assertRaises(inbox.Fail) as e:
                 self.run_call(delete)
         self.assertIn('deleting a folder', str(e.exception))
+        self.assertEqual(len(self.client.calls), 1)
+
+    def test_a_chat_is_only_marked_unread_one_at_a_time(self):
+        mark = fake_request('messages', 'MarkDialogUnreadRequest')
+        mark.peer, mark.unread, mark.parent_peer = type('InputDialogPeer', (), {})(), True, None
+        with self.assertRaises(inbox.Fail):
+            self.run_call(mark)  # not while reading
+        with self.account.writing():
+            self.assertEqual(self.run_call(mark), 'ok')
+            for field, value in (('unread', None), ('unread', False), ('parent_peer', PeerChannel(5)),
+                                 ('peer', type('InputDialogPeerFolder', (), {})())):
+                with mock.patch.object(mark, field, value), self.assertRaises(inbox.Fail) as e:
+                    self.run_call(mark)
+                self.assertIn('marks one chat unread', str(e.exception))
         self.assertEqual(len(self.client.calls), 1)
 
     def test_a_chat_moves_only_into_the_archive_or_back(self):
@@ -1766,6 +1790,40 @@ class SendReplies(Sending):
         p = self.payload('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105}])
         self.assertEqual((p['sent'][0]['message_id'], p['sent'][0]['marked_read']), (9001, False))
         self.assertEqual(inbox.sends_last_hour(), 1)
+
+    def test_a_reply_may_leave_the_chat_unread(self):
+        p = self.payload('send_replies', replies=[
+            {'chat': 11, 'text': 'Спасибо!', 'seen_up_to': 105, 'keep_unread': True},
+            {'chat': 12, 'text': 'а', 'seen_up_to': 201, 'keep_unread': False}])
+        self.assertEqual(self.tg.read_marks, [(11, 105), (12, 201)])
+        self.assertEqual(self.tg.unread_marks, [(11, 1)])  # after its own read mark, which could take it off
+        self.assertEqual((p['sent'][0]['marked_read'], p['sent'][0]['marked_unread']), (True, True))
+        self.assertNotIn('marked_unread', p['sent'][1])
+
+    def test_a_reaction_and_a_scheduled_text_may_leave_it_unread_too(self):
+        self.payload('send_replies', replies=[
+            {'chat': 11, 'reaction': '👍', 'seen_up_to': 105, 'keep_unread': True},
+            {'chat': 12, 'text': 'а', 'seen_up_to': 201, 'schedule_at': later(hours=2), 'keep_unread': True}])
+        self.assertEqual([c for c, _ in self.tg.unread_marks], [11, 12])
+
+    def test_a_failed_unread_mark_does_not_lose_the_send(self):
+        for how in (ConnectionError('lost'), RPCError('PEER_ID_INVALID'), None):
+            with self.subTest(how=how):
+                self.setUp()
+                self.tg.flow_fails[11] = how
+                self.tg.unread_refused = {11} if how is None else set()
+                p = self.payload('send_replies', replies=[
+                    {'chat': 11, 'text': 'а', 'seen_up_to': 105, 'keep_unread': True},
+                    {'chat': 12, 'text': 'б', 'seen_up_to': 201}])
+                self.assertEqual((p['sent'][0]['message_id'], p['sent'][0]['marked_unread']), (9001, False))
+                self.assertEqual(len(self.tg.sent), 2)  # the next reply went
+
+    def test_keep_unread_needs_a_chat_with_messages(self):
+        for reply, words in (({'chat': 'new_person', 'text': 'а', 'keep_unread': True}, 'goes with seen_up_to'),
+                             ({'chat': 'me', 'text': 'а', 'schedule_at': later(hours=2), 'keep_unread': True}, 'goes with seen_up_to'),
+                             ({'chat': 11, 'text': 'а', 'seen_up_to': 105, 'keep_unread': 'yes'}, 'true or false')):
+            self.assertIn(words, self.error('send_replies', replies=[reply]))
+        self.assertEqual((self.tg.sent, self.tg.unread_marks), ([], []))
 
     def test_message_ids_fit_in_32_bits(self):
         self.assertIn('1 to 2147483647', self.error('send_replies', replies=[
@@ -3479,7 +3537,7 @@ class Protocol(Base):
         r = self.rpc({'jsonrpc': '2.0', 'id': 2, 'method': 'initialize', 'params': {'protocolVersion': '1999-01-01'}})
         self.assertEqual(r['result']['protocolVersion'], inbox.PROTOCOLS[0])
         tools = {t['name']: t for t in self.rpc({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/list'})['result']['tools']}
-        writes = {'send_replies', 'mark_read', 'transcribe', 'edit_folder', 'fix_sent', 'archive_chats', 'mute_chats',
+        writes = {'send_replies', 'mark_read', 'mark_unread', 'transcribe', 'edit_folder', 'fix_sent', 'archive_chats', 'mute_chats',
                   'leave_chats', 'rename_contacts', 'hide_stories', 'delete_saved'}
         self.assertEqual(set(tools), writes | {'list_chats', 'overview_chats', 'waiting_for_reply', 'read_chat',
                                                'search_messages', 'lookup_person', 'brief_people', 'get_media', 'list_folders',
@@ -4742,6 +4800,43 @@ class ArchiveChats(Flow):
         self.assertEqual(inbox.planned_last_hour('archive_chats'), 4)
 
 
+class MarkUnread(Flow):
+    def test_a_read_chat_is_marked_and_an_unread_one_left_as_it_is(self):
+        self.tg._dialog(15).dialog.unread_mark = True
+        p = self.payload('mark_unread', chats=[13, 11, 15])  # 11 has unread messages, 15 the mark
+        self.assertEqual([c['result'] for c in p['chats']], ['marked_unread', 'unchanged', 'unchanged'])
+        self.assertEqual((p['marked_unread'], p['unchanged']), (1, 2))
+        self.assertNotIn('partial', p)
+        self.assertEqual([c for c, _ in self.tg.unread_marks], [13])
+        self.assertEqual(self.tg.read_marks, [])
+        intent, applied = self.applied('mark_unread')
+        self.assertEqual((intent['chats'], applied['marked_unread']), ([13], [13]))
+        self.assertIn(13, [c['chat'] for c in self.payload('list_chats')['chats']])  # unread_only shows it now
+
+    def test_a_refusal_is_the_chats_own_and_no_answer_stops_the_call(self):
+        self.tg.unread_refused = {13}
+        self.tg.flow_fails[SECRET_ID] = ConnectionError('lost')
+        p = self.payload('mark_unread', chats=[13, SECRET_ID, MINE_ID])
+        self.assertEqual([c['result'] for c in p['chats']], ['failed', 'unknown', 'not_done'])
+        self.assertIn('Telegram answered no', p['chats'][0]['error'])
+        self.assertEqual((p['partial'], p['stopped_by']), (True, 'ConnectionError'))
+        self.assertIn('outcome unknown', p['note'])
+
+    def test_a_wait_is_kept(self):
+        self.tg.flow_fails[13] = FloodWaitError('FLOOD_WAIT_30')
+        self.assertEqual(self.payload('mark_unread', chats=[13])['not_done'], 1)
+        self.assertIn('Telegram asked to wait', self.error('mark_unread', chats=[13]))
+
+    def test_refusals_mark_nothing(self):
+        for chats, words in (([], 'list of 1 to 50 chats'), (list(range(1, 52)), 'list of 1 to 50 chats'),
+                             ([13, 13], 'named twice'), ([13, 4242], 'unknown chat'), ([13, 777000], 'never shown'),
+                             ([13, ME], 'never shown')):
+            self.assertIn(words, self.error('mark_unread', chats=chats), chats)
+        with mock.patch.object(inbox, 'UNREADS_PER_HOUR', 1):
+            self.assertIn('at most 1 chats an hour', self.error('mark_unread', chats=[13, SECRET_ID]))
+        self.assertEqual((self.tg.unread_marks, self.applied('mark_unread')), ([], []))
+
+
 class Queue(Flow):
     """A long approved list, worked through by launchd."""
 
@@ -5763,6 +5858,7 @@ class LeaveChats(Flow):
 WRITE_CALLS = (('send_replies', {'replies': [{'chat': 12, 'text': 'а', 'seen_up_to': 201}]}),
                ('fix_sent', {'fixes': [{'chat': 12, 'message_id': 201, 'unsend': True}]}),
                ('mark_read', {'chats': [{'chat': 12, 'up_to': 201}]}),
+               ('mark_unread', {'chats': [13]}),
                ('transcribe', {'chat': 11, 'message_ids': [103]}),
                ('edit_folder', {'folder': 'Работа', 'add': [12]}),
                ('archive_chats', {'chats': [12], 'archive': True}),
@@ -5828,7 +5924,7 @@ class ReadOnly(Base):
             self.assertTrue(inbox.read_only())
 
     def test_the_lists_of_tools_that_write_agree(self):
-        self.assertEqual(set(inbox.WRITE_TOOLS), {'send_replies', 'fix_sent', 'mark_read', 'transcribe', 'edit_folder',
+        self.assertEqual(set(inbox.WRITE_TOOLS), {'send_replies', 'fix_sent', 'mark_read', 'mark_unread', 'transcribe', 'edit_folder',
                                                   'archive_chats', 'mute_chats', 'leave_chats', 'rename_contacts',
                                                   'hide_stories', 'delete_saved'})
         self.assertEqual(inbox.ASK_RULES, tuple(f'mcp__tg-inbox__{n}' for n in inbox.WRITE_TOOLS))
@@ -6205,7 +6301,7 @@ class Doctor(Base):
         code, out = self.run_doctor()
         self.assertEqual(code, inbox.ERROR)
         for said in ('no config at', 'TG_API_ID and TG_API_HASH are needed', 'no session in',
-                     'none of the 11 permissions.ask rules is set', 'nothing was changed'):
+                     'none of the 12 permissions.ask rules is set', 'nothing was changed'):
             self.assertIn(said, out)
         self.assertEqual(sorted(str(f) for f in Path(self.tmp.name).rglob('*')), before)
 
@@ -6215,7 +6311,7 @@ class Doctor(Base):
         code, out = self.run_doctor()
         self.assertEqual(code, inbox.OK, out)
         self.assertNotIn('FAIL', out)
-        self.assertIn('names all 11 tools that write', out)
+        self.assertIn('names all 12 tools that write', out)
         self.assertIn('account bound, 1 chat id(s) and 1 @username(s) in exclude, 1 folder(s) in exclude_folders, time zone set', out)
         self.assertIn('exclude holds @usernames', out)  # a warning, not a failure
         for secret in ('12345', FAKE_HASH, FAKE_HASH[:8], 'anna', 'Работа', str(ME)):
@@ -6256,7 +6352,8 @@ class Doctor(Base):
                                            'mcp__other__transcribe', 5]})
         code, out = self.run_doctor()
         self.assertEqual(code, inbox.ERROR)
-        self.assertIn('lacks: mcp__tg-inbox__delete_saved, mcp__tg-inbox__transcribe, mcp__tg-inbox__edit_folder, mcp__tg-inbox__archive_chats, '
+        self.assertIn('lacks: mcp__tg-inbox__delete_saved, mcp__tg-inbox__transcribe, mcp__tg-inbox__mark_unread, '
+                      'mcp__tg-inbox__edit_folder, mcp__tg-inbox__archive_chats, '
                       'mcp__tg-inbox__mute_chats, mcp__tg-inbox__leave_chats, '
                       'mcp__tg-inbox__rename_contacts — Claude Code would not ask', out)
 
@@ -6368,7 +6465,7 @@ class Doctor(Base):
             code, out = self.run_doctor()
             self.assertEqual(code, inbox.ERROR, path)
             self.assertIn('cannot be read (', out)
-            self.assertIn('names all 11 tools that write', out)  # the rest of the look still happens
+            self.assertIn('names all 12 tools that write', out)  # the rest of the look still happens
 
     def test_a_broken_config_is_not_called_read_only(self):
         self.set_up()
@@ -6377,7 +6474,7 @@ class Doctor(Base):
         self.assertEqual(code, inbox.ERROR)
         self.assertNotIn('permissions.ask is not needed', out)
         self.assertIn('the tools that write are off while the config cannot be read', out)
-        self.assertIn('none of the 11 permissions.ask rules is set', out)  # and the rules are still looked at
+        self.assertIn('none of the 12 permissions.ask rules is set', out)  # and the rules are still looked at
 
 
 class Limits(Base):
@@ -6602,7 +6699,7 @@ class Docs(unittest.TestCase):
         self.assertEqual(sorted(rows), sorted(inbox.TOOLS))
 
     def test_both_readmes_carry_every_rule(self):
-        for name, count in (('README.md', 'The eleven `permissions.ask` rules'), ('README.ru.md', 'Одиннадцать правил `permissions.ask`')):
+        for name, count in (('README.md', 'The twelve `permissions.ask` rules'), ('README.ru.md', 'Двенадцать правил `permissions.ask`')):
             readme = self.read(name)
             snippet = next(line for line in readme.splitlines() if '"permissions"' in line and '"ask"' in line)
             self.assertEqual(set(json.loads(snippet)['permissions']['ask']), set(inbox.ASK_RULES), name)
@@ -6614,7 +6711,7 @@ class Docs(unittest.TestCase):
             text = self.read(name)
             self.assertNotRegex(text, r'(?i)\bfour\b', name)  # there were four rules once
             self.assertNotRegex(text, r'(?i)\bfive (tools|rules|entries|`permissions)', name)  # and five before 1.6.0
-        self.assertEqual(len(inbox.ASK_RULES), 11)  # a twelfth tool that writes changes the READMEs' count too
+        self.assertEqual(len(inbox.ASK_RULES), 12)  # a thirteenth tool that writes changes the READMEs' count too
 
     def test_the_readme_has_the_sections_doctor_sends_to(self):
         readme = self.read('README.md')
@@ -6933,6 +7030,20 @@ class RealTelethon(unittest.TestCase):
         wait = FloodWaitError(requests[2], 40)
         with self.assertRaises(FloodWaitError):
             asyncio.run(account([None, refusal, wait]).mute_defaults())  # a wait stops the call, whatever came with it
+
+    def test_a_chat_is_marked_unread_with_telethons_classes(self):
+        from telethon import types
+        account, sent = self.flow_account()
+        anna = types.InputPeerUser(11, 1)
+        with self.assertRaises(inbox.Fail):
+            asyncio.run(account.mark_unread(anna))  # not while reading
+        with account.writing():
+            asyncio.run(account.mark_unread(anna))
+        self.assertEqual([type(r).__name__ for r in sent], ['MarkDialogUnreadRequest'])
+        self.assertEqual((sent[0].peer, sent[0].unread, sent[0].parent_peer), (types.InputDialogPeer(anna), True, None))
+        off = functions.messages.MarkDialogUnreadRequest(peer=types.InputDialogPeer(anna), unread=False)
+        with self.assertRaises(inbox.Fail):
+            inbox.check_request(off, writes=True)
 
     def test_leaving_with_telethons_classes(self):
         from telethon import types

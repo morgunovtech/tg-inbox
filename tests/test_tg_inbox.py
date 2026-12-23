@@ -1818,6 +1818,35 @@ class SendReplies(Sending):
                 self.assertEqual((p['sent'][0]['message_id'], p['sent'][0]['marked_unread']), (9001, False))
                 self.assertEqual(len(self.tg.sent), 2)  # the next reply went
 
+    def test_a_failed_unread_mark_is_said_when_a_later_reply_stops_the_call(self):
+        for how in (ConnectionError('lost'), RPCError('PEER_ID_INVALID')):
+            # the second reply refused by Telegram, or left with no answer: two ways the error is worded
+            for later_failure in (RPCError('USER_IS_BLOCKED'), ConnectionError('lost')):
+                with self.subTest(how=how, later=later_failure):
+                    self.setUp()
+                    self.tg.flow_fails[11] = how
+                    second = {'chat': 12, 'text': 'б', 'seen_up_to': 201}
+                    real = self.tg.send
+
+                    async def send(peer, *a, real=real, failure=later_failure, **k):
+                        if peer == 12:
+                            raise failure
+                        return await real(peer, *a, **k)
+                    self.tg.send = send
+                    text = self.error('send_replies', replies=[
+                        {'chat': 11, 'text': 'а', 'seen_up_to': 105, 'keep_unread': True}, second])
+                    self.assertIn('chat 11 (#9001 + unread mark not confirmed: look in list_chats)', text)
+
+    def test_a_pause_for_the_unread_mark_is_kept_by_both(self):
+        self.tg.flow_fails[11] = FloodWaitError('FLOOD_WAIT_30')
+        p = self.payload('send_replies', replies=[
+            {'chat': 11, 'text': 'а', 'seen_up_to': 105, 'keep_unread': True},
+            {'chat': 12, 'text': 'б', 'seen_up_to': 201, 'keep_unread': True}])
+        self.assertEqual([s['marked_unread'] for s in p['sent']], [False, False])
+        self.assertTrue(all(s['wait_until'] for s in p['sent']))
+        self.assertEqual((len(self.tg.sent), self.tg.unread_marks), (2, []))  # both replies went; 12 was not asked
+        self.assertIn('Telegram asked to wait', self.error('mark_unread', chats=[13]))
+
     def test_keep_unread_needs_a_chat_with_messages(self):
         for reply, words in (({'chat': 'new_person', 'text': 'а', 'keep_unread': True}, 'goes with seen_up_to'),
                              ({'chat': 'me', 'text': 'а', 'schedule_at': later(hours=2), 'keep_unread': True}, 'goes with seen_up_to'),

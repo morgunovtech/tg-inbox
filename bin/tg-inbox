@@ -3765,6 +3765,8 @@ async def t_send_replies(ctx: Ctx, replies: list) -> dict:
                                **({'scheduled': True, 'due': int(when.timestamp())} if when is not None else {})})
             if r['seen_up_to'] is None:
                 continue  # nothing was there to read
+            if r.get('keep_unread'):
+                item['marked_unread'] = False  # until Telegram says yes, also when the call stops here
             try:
                 with ctx.tg.writing():
                     await ctx.tg.read(peer, r['seen_up_to'])
@@ -3773,10 +3775,13 @@ async def t_send_replies(ctx: Ctx, replies: list) -> dict:
                 item['marked_read'] = False
             if r.get('keep_unread'):  # after the read, which may take the mark off
                 try:
-                    with ctx.tg.writing():
+                    refuse_while_waiting('mark_unread')  # one pause for the tool and for this
+                    with keeping_the_pause('mark_unread'), ctx.tg.writing():
                         item['marked_unread'] = await ctx.tg.mark_unread(peer)
                 except Exception:  # noqa: BLE001 — the reply is out; the answer says the mark is not confirmed
-                    item['marked_unread'] = False
+                    until = wait_until('mark_unread')
+                    if until:
+                        item['wait_until'] = iso(until)
     except BaseException as e:
         # only what went, or may have, stays listed: a reply stopped before any part of it left is not «sent»;
         # marked_read: a reply that is done, though its reaction was there before
@@ -3801,7 +3806,8 @@ def _what(s: dict) -> str:
                        *([f'scheduled #{s["scheduled_id"]} for {s["scheduled_for"]}'] if 'scheduled_id' in s else []),
                        *([f'reaction on #{s["reacted_to"]}'] if 'reacted_to' in s else []),
                        *(['reaction already there'] if 'reaction_unchanged' in s else []),
-                       *([f'{s["unknown"]}: outcome unknown'] if 'unknown' in s else [])])
+                       *([f'{s["unknown"]}: outcome unknown'] if 'unknown' in s else []),
+                       *(['unread mark not confirmed: look in list_chats'] if s.get('marked_unread') is False else [])])
 
 
 def not_applied(e: BaseException) -> bool:
@@ -5460,7 +5466,7 @@ TOOLS = {
                        'the chat — what the chat says is checked now, not when it goes out; chat "me" + schedule_at '
                        '+ text is a reminder in Saved Messages. keep_unread=true marks the chat unread again after the '
                        'reply, when the owner wants to come back to it (marked_unread: false — not confirmed, look in '
-                       'list_chats). reaction_unchanged: that very reaction was on the message '
+                       'list_chats; wait_until — when mark_unread may be asked again). reaction_unchanged: that very reaction was on the message '
                        'already — not a failure, the rest went on. «outcome unknown» in an error: the request left and '
                        'no answer came — do not send again, look at the chat first.',
         'schema': {'replies': {'type': 'array', 'minItems': 1, 'maxItems': REPLIES_MAX, 'items': {

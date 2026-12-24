@@ -2204,7 +2204,8 @@ class Promises(unittest.TestCase):
         self.assertEqual(inbox.promise_in('Сможешь завтра? Пришлю сегодня'), ('сегодня', 12 * 3600))
         self.assertEqual(inbox.promise_in('Буду через 10 минут, отчёт скину через 3 часа'), ('через 3 часа', 3 * 3600))
         self.assertEqual(inbox.promise_in('Сегодня не успею, пришлю'), ('пришлю', 24 * 3600))
-        for said in ('Завтра утром не смогу', 'Завтра днём не смогу', 'Сегодня после обеда не смогу', 'Завтра, к сожалению, не смогу', 'Спасибо за сегодня!', 'Завтра не смогу', 'Прости, не отвечу', 'Вчера вечером всё отправил', 'Thanks for today'):
+        for said in ('Завтра утром не смогу', 'Завтра днём не смогу', 'Завтра, боюсь, не смогу',
+                     'Сегодня, думаю, не успею', 'Завтра в школу не смогу', 'Сегодня после обеда не смогу', 'Завтра, к сожалению, не смогу', 'Спасибо за сегодня!', 'Завтра не смогу', 'Прости, не отвечу', 'Вчера вечером всё отправил', 'Thanks for today'):
             self.assertIsNone(inbox.promise_in(said), said)
 
     def test_a_question_is_not_a_promise(self):
@@ -4151,6 +4152,34 @@ class FixScheduled(Sending):
                 self.assertGreater(inbox.scheduled_by_journal(ME, now=time.time() + 30 * 3600)[11], 0)
                 self.assertEqual(self.fix(chat=11, scheduled_id=7001, text='а')['done'], 'edited')
 
+    def test_a_change_the_journal_missed_is_still_its_own(self):
+        real = inbox.audit
+
+        def full(entry):
+            if entry.get('phase') == 'edited':
+                raise OSError('full')
+            return real(entry)
+        with mock.patch.object(inbox, 'audit', full):
+            self.fix(chat=11, scheduled_id=7001, text='Добрый день', schedule_at=later(hours=50))
+        self.assertEqual(self.fix(chat=11, scheduled_id=7001, text='а')['done'], 'edited')
+
+    def test_a_change_telegram_refused_leaves_the_old_time(self):
+        self.tg.flow_fails[11] = RPCError('MESSAGE_ID_INVALID')
+        was = inbox.scheduled_by_journal(ME)[11]
+        self.assertIn('error', self.fix(chat=11, scheduled_id=7001, schedule_at=later(hours=50)))
+        self.assertAlmostEqual(inbox.scheduled_by_journal(ME)[11], was, delta=1)
+
+    def test_a_username_that_moves_during_the_call(self):
+        real, calls = inbox.check_scheduled_fix, []
+
+        async def moved(*a):
+            calls.append(a)
+            peer, cid, was, will = await real(*a)
+            return peer, cid if len(calls) == 1 else 12, was, will
+        with mock.patch.object(inbox, 'check_scheduled_fix', moved):
+            self.assertIn('changed during the call', self.fix(chat=11, scheduled_id=7001, text='а')['error'])
+        self.assertEqual(self.tg.flow, [])
+
     def test_a_first_message_that_waits_has_no_chat_yet(self):
         self.payload('send_replies', replies=[{'chat': 'new_person', 'text': 'Здравствуйте', 'schedule_at': later(hours=9)}])
         self.assertEqual(self.fix(chat='new_person', scheduled_id=7003, unsend=True)['done'], 'unsent')
@@ -5063,6 +5092,12 @@ class MarkUnread(Flow):
 
 
 class SaveDrafts(Flow):
+    def test_an_unknown_outcome_is_looked_up_where_a_draft_shows(self):
+        self.tg.flow_fails[11] = ConnectionError('down')
+        p = self.payload('save_drafts', drafts=[{'chat': 11, 'text': 'а'}, {'chat': 12, 'text': 'б'}])
+        self.assertEqual((p['unknown'], p['not_done']), (1, 1))
+        self.assertIn('my_draft in read_chat', p['note'])
+
     def test_a_draft_stands_in_the_field_and_the_same_one_is_unchanged(self):
         p = self.payload('save_drafts', drafts=[{'chat': 11, 'text': 'Подумаю над этим'}, {'chat': 12, 'text': 'Спасибо'}])
         self.assertEqual(([c['result'] for c in p['chats']], p['drafted']), (['drafted', 'drafted'], 2))
@@ -5113,7 +5148,9 @@ class Smaller(Flow):
 
     def test_a_time_after_for_is_a_promise_unless_it_is_thanks(self):
         for said, word in (("I'll have the slides ready for tomorrow", 'tomorrow'), ('Сделаю за сегодня', 'сегодня'),
-                           ('Завтра занесу документы, но остаться не смогу', 'завтра'), ('Завтра приеду, сегодня не смогу', 'завтра')):
+                           ('Завтра занесу документы, но остаться не смогу', 'завтра'), ('Завтра приеду, сегодня не смогу', 'завтра'),
+                           ('Пришлю договор завтра, но созвониться не смогу', 'завтра'), ("I'll send it tomorrow but I can't call", 'tomorrow'),
+                           ("Thanks, I'll have the slides ready for tomorrow", 'tomorrow'), ('Спасибо, сделаю за сегодня', 'сегодня')):
             self.assertEqual(inbox.promise_in(said)[0], word, said)
 
     def test_a_folder_named_in_digits(self):

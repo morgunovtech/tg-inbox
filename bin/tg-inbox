@@ -745,13 +745,14 @@ def scheduled_ours(account: int, now: float | None = None) -> dict[tuple[int, in
     settled = set()  # the newest line with a known outcome is the last one that counts
     for e in journal_since(now - SCHEDULED_LOOK_DAYS * 86400):
         what = (e.get('tool'), e.get('phase'))
-        if what not in (('send_replies', 'sent'), ('fix_sent', 'edited'), ('fix_sent', 'unsent'), ('fix_sent', 'unknown')) \
+        if what not in (('send_replies', 'sent'), ('fix_sent', 'edited'), ('fix_sent', 'unsent'), ('fix_sent', 'kept'),
+                        ('fix_sent', 'asked')) \
                 or not e.get('scheduled') or e.get('account') != account:
             continue
         chat, msg_id, due = e.get('chat'), e.get('message_id'), e.get('due')
         if type(chat) is not int or type(msg_id) is not int or (chat, msg_id) in settled:
             continue
-        if e['phase'] != 'unknown':
+        if e['phase'] != 'asked':  # written before the change: nobody saw yet whether it took
             settled.add((chat, msg_id))
         if e['phase'] != 'unsent' and isinstance(due, (int, float)):
             states.setdefault((chat, msg_id), []).append((int(due), e.get('mark')))
@@ -3039,19 +3040,26 @@ def is_closer(text: str | None, kind: str | None = None) -> bool:
 
 # What makes a time or a verb no promise: «спасибо за сегодня», «не отвечу», «завтра не смогу», "not today".
 NOT_AHEAD = re.compile(r"(?:\bне|\bвчера|\bnot|n't|(?:\bспасибо|\bблагодар\w*|\bизвини\w*|\bпрости\w*|\bthank\w*|\bthx|\bsorry)"
-                       r"[^.!?…\n]*\b(?:за|for))\s+$", re.IGNORECASE)
+                       r"[^.,;!?…\n]*\b(?:за|for))\s+$", re.IGNORECASE)
 # a refusal later in the same sentence («Завтра утром, к сожалению, не смогу»)…
 CANNOT = re.compile(r"\bне\s+(?:смогу|могу|успею|успеваю|получится|выйдет|буду)\b|\bi\s+(?:can't|cannot|won't)\b", re.IGNORECASE)
-# …unless something is promised before it: a verb in the first person («Завтра занесу, но остаться не смогу»)
-PROMISED = re.compile(r"\b(?<!к )(?!дн[её]м\b)\w+(?:у|ю|[её]м|им)(?:сь|ся)?\b|\b(?:i'll|will|i can)\b", re.IGNORECASE)
+# …unless something is promised before it: a verb in the first person («Завтра занесу, но остаться не смогу»),
+# not «боюсь», «думаю» and not a noun after a preposition («завтра в школу не смогу»)
+PROMISED = re.compile(r"(?<!\bв )(?<!\bна )(?<!\bк )(?<!\bпо )(?<!\bза )\b(?!(?:боюсь|думаю|полагаю|надеюсь|дн[её]м|ему|всем|потому|почему|поэтому)\b)"
+                      r"\w+(?:у|ю|[её]м|им)(?:сь|ся)?\b|\b(?:i'll|will|i can)\b", re.IGNORECASE)
 
 
-def _refused(rest: str) -> bool:
-    """Whether what follows a time or a verb in its sentence takes it back."""
+def _refused(said: str, rest: str) -> bool:
+    """Whether what follows a time or a verb in its sentence takes it back; `said` is the sentence up to it."""
     no = CANNOT.search(rest)
     if no is None:
         return False
     before = rest[:no.start()]
+    if re.fullmatch(r'\s*(?:я\s+)?(?:уже\s+|точно\s+)?', before, re.IGNORECASE):
+        return True
+    if any(not NOT_AHEAD.search(said[:v.start()]) for p in PROMISE_VERBS for v in p.finditer(said)) \
+            or re.search(r"\b(?:i'll|will)\b", said, re.IGNORECASE):
+        return False  # «Пришлю договор завтра, но созвониться не смогу»: another matter is refused
     another_day = any(re.search(r'[,;—–-]\s*(?:а\s+|но\s+)?$', before[:t.start()]) for p, _due, _day in PROMISE_TIMES
                       for t in p.finditer(before))
     return not another_day and not PROMISED.search(before)
@@ -3065,7 +3073,7 @@ def _said(pattern: re.Pattern, text: str) -> list[re.Match]:
         rest = text[found.end():]
         end = re.search(r'[.!?…\n]', rest)
         if (end is None or end.group(0) != '?') and not NOT_AHEAD.search(text[:found.start()]) \
-                and not _refused(rest[:end.start()] if end else rest):
+                and not _refused(re.split(r'[.!?…\n]', text[:found.end()])[-1], rest[:end.start()] if end else rest):
             out.append(found)
     return out
 
@@ -4107,7 +4115,7 @@ SCHEDULED_DRIFT = 60  # seconds a scheduled time may differ from the journal's a
 
 
 async def check_scheduled_fix(ctx: Ctx, f: dict, ours: dict) -> tuple:
-    """(peer, chat id, the moment it goes out after the change, text_mark of the text after it) of a text
+    """(peer, chat id, (the moment it goes out, text_mark of its text) now, the same after the change) of a text
     that tg-inbox scheduled and that still waits as it left it: the same moment, the same words."""
     if f['chat'] == SELF:
         ctx.chats.append(ctx.me)
@@ -4143,7 +4151,7 @@ async def check_scheduled_fix(ctx: Ctx, f: dict, ours: dict) -> tuple:
     elif f['text'] is not None and too_late(at):
         raise Fail(REFUSED, f'scheduled message #{msg_id} of chat {cid} goes out in less than a minute: too late to '
                             'change its text; cancel it (unsend) or give it a later schedule_at')
-    return peer, cid, f['schedule_at'] or at, mark if f['text'] is None else text_mark(f['text'])
+    return peer, cid, (at, mark), (f['schedule_at'] or at, mark if f['text'] is None else text_mark(f['text']))
 
 
 def too_late(when: dt.datetime) -> bool:
@@ -4159,7 +4167,7 @@ async def t_fix_sent(ctx: Ctx, fixes: list) -> dict:
     for f in fixes:  # every message is checked before any is touched
         if f['scheduled_id'] is not None:
             msg_id = f['scheduled_id']
-            peer, cid, when, _mark = await check_scheduled_fix(ctx, f, waiting)
+            peer, cid, _was, (when, _mark) = await check_scheduled_fix(ctx, f, waiting)
             if (cid, msg_id, True) in seen:
                 raise Fail(REFUSED, f'scheduled message #{msg_id} of chat {cid} is named twice')
             seen.add((cid, msg_id, True))
@@ -4181,6 +4189,9 @@ async def t_fix_sent(ctx: Ctx, fixes: list) -> dict:
         plan.append((peer, cid, msg_id, f, None))
     done = []
 
+    def state(known: tuple) -> dict:
+        return {'scheduled': True, 'due': int(known[0].timestamp()), 'mark': known[1]}
+
     async def change(peer, msg_id: int, f: dict, when: dt.datetime | None) -> None:
         with ctx.tg.fixing(msg_id, scheduled=when is not None):
             if when is None:
@@ -4199,14 +4210,19 @@ async def t_fix_sent(ctx: Ctx, fixes: list) -> dict:
         try:
             if when is not None:  # again, right before the change: the owner may have rewritten or moved it meanwhile
                 named = len(ctx.chats)
-                _peer, _cid, when, mark = await check_scheduled_fix(ctx, f, waiting)
+                _peer, now_cid, was, will = await check_scheduled_fix(ctx, f, waiting)
                 del ctx.chats[named:]
-                line |= {'scheduled': True, 'due': int(when.timestamp()), 'mark': mark}
+                if now_cid != cid:  # an @username moved to another chat meanwhile
+                    raise Fail(REFUSED, f'chat {cid} changed during the call: check it again')
+                when = will[0]
+                line |= state(will)
+                if not f['unsend']:  # first the journal: a change it does not know would look like the owner's
+                    audit({'tool': 'fix_sent', 'phase': 'asked', **line})
             asked = True
             await change(peer, msg_id, f, when)
         except Exception as e:  # noqa: BLE001 — sorted: one message's refusal, or the whole call stops
-            if asked and when is not None and not f['unsend'] and not not_applied(e):
-                audit_quietly({'tool': 'fix_sent', 'phase': 'unknown', **line})  # either state may hold now
+            if asked and when is not None and not f['unsend'] and not_applied(e):
+                audit_quietly({'tool': 'fix_sent', 'phase': 'kept', **line, **state(was)})
             if isinstance(e, Fail) and e.code == REFUSED and not asked:
                 item['error'] = str(e)
                 continue
@@ -4258,8 +4274,12 @@ async def t_save_drafts(ctx: Ctx, drafts: list) -> dict:
         if not taken:
             raise Fail(ERROR, 'Telegram answered no: nothing was changed')
 
-    return await change_chats(ctx, 'save_drafts', targets, lambda t: draft_text(t[3]) != texts[t[1]], act,
+    out = await change_chats(ctx, 'save_drafts', targets, lambda t: draft_text(t[3]) != texts[t[1]], act,
                               'drafted', DRAFTS_PER_HOUR, {'lengths': [len(x) for x in texts.values()]})
+    if out.get('unknown'):
+        out['note'] = ('outcome unknown for the chat marked unknown: the request left and no answer came. Look at my_draft '
+                       'in read_chat before asking again; the chats marked not_done were not touched')
+    return out
 
 
 async def t_mark_read(ctx: Ctx, chats: list) -> dict:

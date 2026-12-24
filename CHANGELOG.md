@@ -4,7 +4,7 @@
 
 What was scheduled can be changed, and a reply can wait in the chat's input field for you to finish. On update: add `mcp__tg-inbox__save_drafts` to `permissions.ask` (`tg-inbox doctor` names it while it is missing), and copy `agents/tg-triage.md` again if you use it.
 
-- `fix_sent` changes a text or a reminder tg-inbox scheduled while it still waits: a new text, a new time, or cancelled (`scheduled_id`). One you moved or wrote yourself stays yours.
+- `fix_sent` changes a text or a reminder tg-inbox scheduled while it still waits: a new text, a new time, or cancelled (`scheduled_id`). One you moved, rewrote or wrote yourself stays yours: the journal keeps a keyed hash of a scheduled text to tell.
 - New tool `save_drafts`: a text into the input field of up to 20 chats; you finish and send it. A draft that stands there is never replaced.
 - `read_chat` shows `my_draft`, what you began to write; `read_saved` shows the reminders still to come.
 - A reply with `keep_unread` that breaks off half-way says that the mark was not confirmed.
@@ -13,7 +13,7 @@ What was scheduled can be changed, and a reply can wait in the chat's input fiel
 - «Спасибо за сегодня», «завтра не смогу» and «не отвечу» are no longer called promises, and of several times in a message the latest counts.
 - `greeted_today` is right when `read_chat` is asked for unread messages and there are none.
 - A folder named in digits («2026») can be created and named.
-- The queue looks at a whole list again after a pause Telegram asked for, and marking a chat unread takes it out of the list of chats to leave.
+- The queue looks at a whole list again after a pause Telegram asked for, and marking a chat unread, with a reply too, takes it out of the list of chats to leave.
 - Docs: where the config is with `XDG_CONFIG_HOME`, the `PATH` a cron job needs, and that `TG_INBOX_READ_ONLY` does not stop the schedule of `queue`.
 
 ## 1.18.0 — 2026-12-23

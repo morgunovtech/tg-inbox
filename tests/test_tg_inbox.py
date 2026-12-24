@@ -740,7 +740,7 @@ class Clean(unittest.TestCase):
         self.assertEqual(inbox.clean('❤️'), '❤️')
 
     def test_keys_known_by_their_first_letters_are_masked(self):
-        for key in ('ghp_' + 'a1' * 18, 'github_pat_' + 'A1' * 20, 'sk-' + 'ant-api03-' + 'x9' * 20, 'AK' + 'IA' + 'Q7' * 8,
+        for key in ('ghp_' + 'a1' * 18, 'github_pat_' + 'A1' * 20, 'xa' + 'pp-1-A0' + 'B1' * 8, 'sk-' + 'ant-api03-' + 'x9' * 20, 'AK' + 'IA' + 'Q7' * 8,
                     'xox' + 'b-' + '123456789012-abc', 'ey' + 'J' + 'a1' * 9 + '.eyJ' + 'b2' * 9 + '.' + 'c3' * 9):
             self.assertEqual(inbox.safe_text(f'вот {key} держи'), 'вот <token> держи')
         for word in ('sk-learn-is-a-library-for-people', 'task-management-in-2026-is-hard-work', 'AKIAN'):
@@ -2204,7 +2204,7 @@ class Promises(unittest.TestCase):
         self.assertEqual(inbox.promise_in('Сможешь завтра? Пришлю сегодня'), ('сегодня', 12 * 3600))
         self.assertEqual(inbox.promise_in('Буду через 10 минут, отчёт скину через 3 часа'), ('через 3 часа', 3 * 3600))
         self.assertEqual(inbox.promise_in('Сегодня не успею, пришлю'), ('пришлю', 24 * 3600))
-        for said in ('Спасибо за сегодня!', 'Завтра не смогу', 'Прости, не отвечу', 'Вчера вечером всё отправил', 'Thanks for today'):
+        for said in ('Завтра утром не смогу', 'Завтра днём не смогу', 'Сегодня после обеда не смогу', 'Завтра, к сожалению, не смогу', 'Спасибо за сегодня!', 'Завтра не смогу', 'Прости, не отвечу', 'Вчера вечером всё отправил', 'Thanks for today'):
             self.assertIsNone(inbox.promise_in(said), said)
 
     def test_a_question_is_not_a_promise(self):
@@ -4113,11 +4113,53 @@ class FixScheduled(Sending):
         self.assertIn('any more', self.error('fix_sent', fixes=[{**one, 'scheduled_id': 7001}]))
         self.assertEqual(self.tg.flow, [])
 
+    def test_what_the_owner_rewrote_is_his(self):
+        to, _text, when = self.tg.scheduled[0]
+        self.tg.scheduled[0] = (to, 'Доброе утро, Анна', when)  # the time as it was
+        for change in ({'text': 'а'}, {'unsend': True}, {'schedule_at': later(hours=50)}):
+            self.assertIn('the owner has rewritten it', self.error('fix_sent', fixes=[{'chat': 11, 'scheduled_id': 7001, **change}]))
+        self.assertEqual(self.tg.flow, [])
+        self.assertNotIn('утро', inbox.audit_path().read_text('utf8'))
+        self.assertEqual((inbox.audit_path().parent / 'mark.key').stat().st_mode & 0o777, 0o600)
+
+    def test_he_rewrites_it_while_the_call_works(self):
+        real, looks = self.tg.scheduled_list, []
+
+        async def scheduled_list(peer):
+            looks.append(peer)
+            if len(looks) == 2:
+                self.tg.scheduled[0] = (11, 'Сам', self.tg.scheduled[0][2])
+            return await real(peer)
+        self.tg.scheduled_list = scheduled_list
+        self.assertIn('rewritten', self.fix(chat=11, scheduled_id=7001, text='а')['error'])
+        self.assertEqual(self.tg.scheduled[0][1], 'Сам')
+
+    def test_a_line_from_before_marks(self):
+        lines = [json.loads(x) for x in inbox.audit_path().read_text('utf8').splitlines()]
+        inbox.audit_path().write_text(''.join(json.dumps({k: v for k, v in x.items() if k != 'mark'}) + '\n' for x in lines), 'utf8')
+        self.assertEqual(self.fix(chat=11, scheduled_id=7001, text='а')['done'], 'edited')
+
+    def test_a_move_without_an_answer_is_still_its_own_either_way(self):
+        when = later(hours=50)
+        for arrived in (False, True):
+            with self.subTest(arrived=arrived):
+                self.tg.flow_fails[11] = ConnectionError('down')
+                self.assertIn('look whether it changed', self.error('fix_sent', fixes=[{'chat': 11, 'scheduled_id': 7001, 'schedule_at': when}]))
+                self.tg.flow_fails.clear()
+                if arrived:
+                    self.tg.scheduled[0] = (*self.tg.scheduled[0][:2], dt.datetime.fromisoformat(when))
+                self.assertGreater(inbox.scheduled_by_journal(ME, now=time.time() + 30 * 3600)[11], 0)
+                self.assertEqual(self.fix(chat=11, scheduled_id=7001, text='а')['done'], 'edited')
+
+    def test_a_first_message_that_waits_has_no_chat_yet(self):
+        self.payload('send_replies', replies=[{'chat': 'new_person', 'text': 'Здравствуйте', 'schedule_at': later(hours=9)}])
+        self.assertEqual(self.fix(chat='new_person', scheduled_id=7003, unsend=True)['done'], 'unsent')
+
     def test_a_text_about_to_go_out_is_not_edited(self):
         with mock.patch.object(inbox, 'too_late', return_value=True):
             self.assertIn('too late to', self.error('fix_sent', fixes=[{'chat': 11, 'scheduled_id': 7001, 'text': 'а'}]))
         with mock.patch.object(inbox, 'too_late', side_effect=[False, True]):  # it came close while the call was at work
-            self.assertIn('too late', self.fix(chat=11, scheduled_id=7001, text='а')['error'])
+            self.assertIn('too late to', self.fix(chat=11, scheduled_id=7001, text='а')['error'])
         self.assertEqual(self.tg.flow, [])
 
     def test_a_broken_call_names_the_scheduled_message(self):
@@ -5069,6 +5111,11 @@ class SaveDrafts(Flow):
 class Smaller(Flow):
     """Findings of the review for 1.19.0."""
 
+    def test_a_time_after_for_is_a_promise_unless_it_is_thanks(self):
+        for said, word in (("I'll have the slides ready for tomorrow", 'tomorrow'), ('Сделаю за сегодня', 'сегодня'),
+                           ('Завтра занесу документы, но остаться не смогу', 'завтра'), ('Завтра приеду, сегодня не смогу', 'завтра')):
+            self.assertEqual(inbox.promise_in(said)[0], word, said)
+
     def test_a_folder_named_in_digits(self):
         p = self.payload('edit_folder', folder='2026', create=True, add=[11])
         self.assertTrue(p['created'])
@@ -5340,6 +5387,19 @@ class Queue(Flow):
             self.work()
         got = self.lists()[0]
         self.assertEqual((self.tg.flow, got['left'], got['cancelled'], 'refused' in got), ([], 0, 2, False))
+
+    def test_a_reply_that_keeps_its_chat_unread_takes_it_off_the_leave_list(self):
+        self.leaving()
+        waiting = self.lists()[0]['left']
+        top = self.tg._dialog(CLUB_ID).message.id
+        self.tg.histories[CLUB_ID] = [self.tg._dialog(CLUB_ID).message]
+        self.payload('read_chat', chat=CLUB_ID)
+        reply = {'chat': CLUB_ID, 'text': 'а', 'seen_up_to': top}
+        self.assertNotIn('taken_out_of_queue', self.payload('send_replies', replies=[reply]))  # a goodbye, maybe
+        self.assertEqual(self.lists()[0]['left'], waiting)
+        self.tg.after_send = lambda tg: self.assertEqual(inbox.held_now('leave_chats', [CLUB_ID]), {CLUB_ID})
+        self.assertEqual(self.payload('send_replies', replies=[{**reply, 'keep_unread': True}])['taken_out_of_queue'], 1)
+        self.assertEqual(self.lists()[0]['left'], waiting - 1)
 
     def test_a_folder_telegram_refuses_says_what_left_the_queue(self):
         self.leaving()

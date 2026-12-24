@@ -120,6 +120,7 @@ import contextlib
 import copy
 import datetime as dt
 import fcntl
+import hmac
 import itertools
 import json
 import mimetypes
@@ -734,31 +735,51 @@ def read_receipt(chat: int, up_to: int, account: int, now: float | None = None) 
     return None
 
 
-def scheduled_ours(account: int, now: float | None = None) -> dict[tuple[int, int], int]:
-    """{(chat, scheduled id): the moment it goes out} of the texts tg-inbox scheduled for this account
-    that are still to go out, from the journal's last SCHEDULED_LOOK_DAYS: as fix_sent left them, without
-    those it cancelled. A line that names another account, or none, says nothing about this one."""
+def scheduled_ours(account: int, now: float | None = None) -> dict[tuple[int, int], list[tuple[int, str | None]]]:
+    """{(chat, scheduled id): [(the moment it goes out, text_mark of its text)]} of the texts tg-inbox
+    scheduled for this account that are still to go out, from the journal's last SCHEDULED_LOOK_DAYS: as
+    fix_sent left them, without those it cancelled. More than one state: a change got no answer, and
+    either may hold. A line that names another account, or none, says nothing about this one."""
     now = now or time.time()
-    out: dict[tuple[int, int], int] = {}
-    settled = set()  # the newest line about a message is the one that counts
+    states: dict[tuple[int, int], list] = {}
+    settled = set()  # the newest line with a known outcome is the last one that counts
     for e in journal_since(now - SCHEDULED_LOOK_DAYS * 86400):
-        if (e.get('tool'), e.get('phase')) not in (('send_replies', 'sent'), ('fix_sent', 'edited'), ('fix_sent', 'unsent')) \
+        what = (e.get('tool'), e.get('phase'))
+        if what not in (('send_replies', 'sent'), ('fix_sent', 'edited'), ('fix_sent', 'unsent'), ('fix_sent', 'unknown')) \
                 or not e.get('scheduled') or e.get('account') != account:
             continue
         chat, msg_id, due = e.get('chat'), e.get('message_id'), e.get('due')
         if type(chat) is not int or type(msg_id) is not int or (chat, msg_id) in settled:
             continue
-        settled.add((chat, msg_id))
-        if e['phase'] != 'unsent' and isinstance(due, (int, float)) and due > now:
-            out[chat, msg_id] = int(due)
-    return out
+        if e['phase'] != 'unknown':
+            settled.add((chat, msg_id))
+        if e['phase'] != 'unsent' and isinstance(due, (int, float)):
+            states.setdefault((chat, msg_id), []).append((int(due), e.get('mark')))
+    return {key: known for key, known in states.items() if max(due for due, _ in known) > now}
+
+
+def text_mark(text: str | None) -> str:
+    """What the journal keeps of a scheduled text, to see later whether the owner has rewritten it: a
+    keyed hash, the key in a file of its own beside the journal, so the line alone gives no way to
+    try texts against it. Spaces do not count: Telegram trims them."""
+    path = audit_path().parent / 'mark.key'
+    try:
+        key = path.read_bytes()
+    except FileNotFoundError:
+        key = b''
+    if len(key) != 32:
+        key = os.urandom(32)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(key)
+    return hmac.new(key, ' '.join((text or '').split()).encode(), 'sha256').hexdigest()[:16]
 
 
 def scheduled_by_journal(account: int, now: float | None = None) -> dict[int, float]:
     """{chat: the latest moment a text tg-inbox scheduled there for this account is still to go out}."""
     out: dict[int, float] = {}
-    for (chat, _id), due in scheduled_ours(account, now).items():
-        out[chat] = max(out.get(chat, 0), due)
+    for (chat, _id), known in scheduled_ours(account, now).items():
+        out[chat] = max(out.get(chat, 0), *(due for due, _ in known))
     return out
 
 
@@ -832,7 +853,7 @@ def _redact(text: str) -> str:
 # Keys that say by their first letters what they are: GitHub, GitLab, Anthropic and OpenAI, Slack, AWS, Google, a JWT.
 KEY_SHAPES = re.compile(
     r'(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}'
-    r'|sk-(?=[A-Za-z_-]*[0-9])[A-Za-z0-9_-]{20,}|xox[abeprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])'
+    r'|sk-(?=[A-Za-z_-]*[0-9])[A-Za-z0-9_-]{20,}|(?:xox[abeprs]|xapp)-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])'
     r'|AIza[A-Za-z0-9_-]{35}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})')
 
 
@@ -2697,7 +2718,8 @@ def queue_file():
 
 # what a tool says about a chat, and the waiting lists that say otherwise about it
 OVERRULES = {'archive_chats': QUEUE_TOOLS, 'leave_chats': QUEUE_TOOLS, 'mute_chats': ('leave_chats',),
-             'edit_folder': ('leave_chats',), 'mark_unread': ('leave_chats',)}
+             'edit_folder': ('leave_chats',), 'mark_unread': ('leave_chats',),
+             'send_replies': ('leave_chats',)}  # only a reply that keeps its chat unread: he means to come back
 
 
 def unqueue(tool: str, chats: set[int]) -> int:
@@ -2741,7 +2763,10 @@ def holding(tool: str, args: dict):
     whichever list they are or get into meanwhile: he is deciding about them. The call takes them out of
     the lists (unqueue), or is refused and leaves them there (one that fails later says how many it took out). A chat named by @username is not known by id
     here: then every chat of those lists is held. A mark left by a killed process ends by itself."""
-    named = args.get('add' if tool == 'edit_folder' else 'chats') or []
+    if tool == 'send_replies':
+        named = [r['chat'] for r in args.get('replies') or [] if r.get('keep_unread')]
+    else:
+        named = args.get('add' if tool == 'edit_folder' else 'chats') or []
     if tool not in OVERRULES or not named:
         yield
         return
@@ -3013,9 +3038,23 @@ def is_closer(text: str | None, kind: str | None = None) -> bool:
 
 
 # What makes a time or a verb no promise: «спасибо за сегодня», «не отвечу», «завтра не смогу», "not today".
-NOT_AHEAD = re.compile(r"(?:\bза|\bне|\bвчера|\bfor|\bnot|n't)\s+$", re.IGNORECASE)
-CANNOT = re.compile(r'^\s+(?:я\s+)?(?:уже\s+|точно\s+)?не\s+(?:смогу|могу|успею|успеваю|получится|выйдет|буду)\b|'
-                    r"^\s+i\s+(?:can't|cannot|won't)\b", re.IGNORECASE)
+NOT_AHEAD = re.compile(r"(?:\bне|\bвчера|\bnot|n't|(?:\bспасибо|\bблагодар\w*|\bизвини\w*|\bпрости\w*|\bthank\w*|\bthx|\bsorry)"
+                       r"[^.!?…\n]*\b(?:за|for))\s+$", re.IGNORECASE)
+# a refusal later in the same sentence («Завтра утром, к сожалению, не смогу»)…
+CANNOT = re.compile(r"\bне\s+(?:смогу|могу|успею|успеваю|получится|выйдет|буду)\b|\bi\s+(?:can't|cannot|won't)\b", re.IGNORECASE)
+# …unless something is promised before it: a verb in the first person («Завтра занесу, но остаться не смогу»)
+PROMISED = re.compile(r"\b(?<!к )(?!дн[её]м\b)\w+(?:у|ю|[её]м|им)(?:сь|ся)?\b|\b(?:i'll|will|i can)\b", re.IGNORECASE)
+
+
+def _refused(rest: str) -> bool:
+    """Whether what follows a time or a verb in its sentence takes it back."""
+    no = CANNOT.search(rest)
+    if no is None:
+        return False
+    before = rest[:no.start()]
+    another_day = any(re.search(r'[,;—–-]\s*(?:а\s+|но\s+)?$', before[:t.start()]) for p, _due, _day in PROMISE_TIMES
+                      for t in p.finditer(before))
+    return not another_day and not PROMISED.search(before)
 
 
 def _said(pattern: re.Pattern, text: str) -> list[re.Match]:
@@ -3023,9 +3062,10 @@ def _said(pattern: re.Pattern, text: str) -> list[re.Match]:
     not as a refusal or a thank-you."""
     out = []
     for found in pattern.finditer(text):
-        end = re.search(r'[.!?…\n]', text[found.end():])
+        rest = text[found.end():]
+        end = re.search(r'[.!?…\n]', rest)
         if (end is None or end.group(0) != '?') and not NOT_AHEAD.search(text[:found.start()]) \
-                and not CANNOT.match(text[found.end():]):
+                and not _refused(rest[:end.start()] if end else rest):
             out.append(found)
     return out
 
@@ -3793,6 +3833,7 @@ async def t_send_replies(ctx: Ctx, replies: list) -> dict:
            'lengths': [len(p[2]['text'] or '') for p in plan],
            'reactions': sum(1 for p in plan if p[2].get('reaction')),
            'scheduled': sum(1 for p in plan if p[2].get('schedule_at'))})
+    unqueued = ctx.unqueued = unqueue('send_replies', {p[1] for p in plan if p[2].get('keep_unread')})
     sent = ctx.sent  # what went out, whatever happens to the rest
 
     async def still_as_shown(peer, cid: int, r: dict) -> tuple:
@@ -3849,6 +3890,7 @@ async def t_send_replies(ctx: Ctx, replies: list) -> dict:
                 when = r.get('schedule_at')
                 if when is not None:
                     check_schedule(when)  # the checks took time
+                    mark = text_mark(r['text'])  # before the send: a disk that says no stops it here
                 try:
                     with ctx.tg.writing():
                         msg_id = await ctx.tg.send(peer, r['text'], r.get('reply_to'), when)
@@ -3865,7 +3907,8 @@ async def t_send_replies(ctx: Ctx, replies: list) -> dict:
                 item['length'] = len(r['text'])
                 _journal_sent(ctx, {'chat': cid, 'message_id': msg_id, 'length': len(r['text']),
                                **({'new': True} if contact is not None else {}),
-                               **({'scheduled': True, 'due': int(when.timestamp())} if when is not None else {})})
+                               **({'scheduled': True, 'due': int(when.timestamp()), 'mark': mark}
+                                  if when is not None else {})})
             if r['seen_up_to'] is None:
                 continue  # nothing was there to read
             try:
@@ -3892,7 +3935,7 @@ async def t_send_replies(ctx: Ctx, replies: list) -> dict:
             raise
         raise Fail(e.code, f'{e}. Already sent before this: ' +
                    ', '.join(f'chat {s["chat"]} ({_what(s)})' for s in sent) + ' — do not send those again') from None
-    return {'sent': sent}
+    return {'sent': sent, **({'taken_out_of_queue': unqueued} if unqueued else {})}
 
 
 def _journal_sent(ctx: Ctx, entry: dict, phase: str = 'sent') -> None:
@@ -4064,14 +4107,19 @@ SCHEDULED_DRIFT = 60  # seconds a scheduled time may differ from the journal's a
 
 
 async def check_scheduled_fix(ctx: Ctx, f: dict, ours: dict) -> tuple:
-    """(peer, chat id, scheduled id, the moment it goes out after the change) of a text that tg-inbox
-    scheduled and that still waits as it was."""
+    """(peer, chat id, the moment it goes out after the change, text_mark of the text after it) of a text
+    that tg-inbox scheduled and that still waits as it left it: the same moment, the same words."""
     if f['chat'] == SELF:
         ctx.chats.append(ctx.me)
         peer, cid = SELF, ctx.me
     else:
-        peer, _dialog, _top, entity, _ = await open_chat(ctx, f['chat'])
-        cid = pid(entity)
+        try:
+            peer, _dialog, _top, entity, _ = await open_chat(ctx, f['chat'])
+            cid = pid(entity)
+        except Fail as e:
+            if str(e) != NO_CHAT:
+                raise
+            peer, cid, _top, _contact = await check_new_chat(ctx, f['chat'], None)  # a first message still waits
     msg_id = f['scheduled_id']
     if (cid, msg_id) not in ours:
         raise Fail(REFUSED, f'scheduled message #{msg_id} of chat {cid} is not one tg-inbox scheduled and that still '
@@ -4080,15 +4128,22 @@ async def check_scheduled_fix(ctx: Ctx, f: dict, ours: dict) -> tuple:
     if m is None:
         raise Fail(REFUSED, f'chat {cid} has no scheduled message #{msg_id} any more: it went out, or the owner '
                             'removed it')
-    if abs(_when(m).timestamp() - ours[cid, msg_id]) >= SCHEDULED_DRIFT:
+    at, mark = _when(m), text_mark(getattr(m, 'message', None))
+    same_time = [known for due, known in ours[cid, msg_id] if abs(at.timestamp() - due) < SCHEDULED_DRIFT]
+    if not same_time:
         raise Fail(REFUSED, f'scheduled message #{msg_id} of chat {cid} goes out at another time than tg-inbox set: '
                             'the owner has changed it, and changes it further in Telegram')
+    # a line from before 1.19.0 has no mark: then any edit since is the owner's
+    if not any(mark == known if known else not getattr(m, 'edit_date', None) for known in same_time) \
+            or type(getattr(m, 'media', None)).__name__ not in ('NoneType', 'MessageMediaEmpty', 'MessageMediaWebPage'):
+        raise Fail(REFUSED, f'scheduled message #{msg_id} of chat {cid} is not what tg-inbox wrote: the owner has '
+                            'rewritten it, and changes it further in Telegram')
     if f['schedule_at'] is not None:
         check_schedule(f['schedule_at'])
-    elif f['text'] is not None and too_late(_when(m)):
+    elif f['text'] is not None and too_late(at):
         raise Fail(REFUSED, f'scheduled message #{msg_id} of chat {cid} goes out in less than a minute: too late to '
                             'change its text; cancel it (unsend) or give it a later schedule_at')
-    return peer, cid, msg_id, f['schedule_at'] or _when(m)
+    return peer, cid, f['schedule_at'] or at, mark if f['text'] is None else text_mark(f['text'])
 
 
 def too_late(when: dt.datetime) -> bool:
@@ -4103,7 +4158,8 @@ async def t_fix_sent(ctx: Ctx, fixes: list) -> dict:
     plan, seen = [], set()
     for f in fixes:  # every message is checked before any is touched
         if f['scheduled_id'] is not None:
-            peer, cid, msg_id, when = await check_scheduled_fix(ctx, f, waiting)
+            msg_id = f['scheduled_id']
+            peer, cid, when, _mark = await check_scheduled_fix(ctx, f, waiting)
             if (cid, msg_id, True) in seen:
                 raise Fail(REFUSED, f'scheduled message #{msg_id} of chat {cid} is named twice')
             seen.add((cid, msg_id, True))
@@ -4137,12 +4193,23 @@ async def t_fix_sent(ctx: Ctx, fixes: list) -> dict:
     for peer, cid, msg_id, f, when in plan:
         item = {'chat': cid, 'message_id' if when is None else 'scheduled_id': msg_id}
         done.append(item)
-        if when is not None and not f['unsend'] and too_late(when):  # the changes before it took their time
-            item['error'] = 'too late: it goes out in less than a minute, not changed'
-            continue
+        line = {'account': ctx.me, 'chat': cid, 'message_id': msg_id,
+                **({'length': len(f['text'])} if f['text'] is not None else {})}
+        asked = False
         try:
+            if when is not None:  # again, right before the change: the owner may have rewritten or moved it meanwhile
+                named = len(ctx.chats)
+                _peer, _cid, when, mark = await check_scheduled_fix(ctx, f, waiting)
+                del ctx.chats[named:]
+                line |= {'scheduled': True, 'due': int(when.timestamp()), 'mark': mark}
+            asked = True
             await change(peer, msg_id, f, when)
         except Exception as e:  # noqa: BLE001 — sorted: one message's refusal, or the whole call stops
+            if asked and when is not None and not f['unsend'] and not not_applied(e):
+                audit_quietly({'tool': 'fix_sent', 'phase': 'unknown', **line})  # either state may hold now
+            if isinstance(e, Fail) and e.code == REFUSED and not asked:
+                item['error'] = str(e)
+                continue
             if isinstance(e, Fail) or stops_the_call(e):
                 e = e if isinstance(e, Fail) else telegram_error(e)  # a bug goes up as it is
                 already = ', '.join(f'chat {d["chat"]} {_fixed(d)} {d["done"]}' for d in done if 'done' in d)
@@ -4153,9 +4220,7 @@ async def t_fix_sent(ctx: Ctx, fixes: list) -> dict:
         item['done'] = 'unsent' if f['unsend'] else 'edited'
         if when is not None and not f['unsend']:
             item['scheduled_for'] = when.isoformat()
-        audit_quietly({'tool': 'fix_sent', 'phase': item['done'], 'account': ctx.me, 'chat': cid, 'message_id': msg_id,
-                       **({'length': len(f['text'])} if f['text'] is not None else {}),
-                       **({'scheduled': True, 'due': int(when.timestamp())} if when is not None else {})})
+        audit_quietly({'tool': 'fix_sent', 'phase': item['done'], **line})
     return {'fixed': done}
 
 

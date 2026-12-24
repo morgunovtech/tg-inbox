@@ -3050,6 +3050,7 @@ CANNOT = re.compile(r"\bне\s+(?:смогу|могу|успею|успеваю|
 PROMISED = re.compile(r"(?<!\bв )(?<!\bна )(?<!\bк )(?<!\bпо )(?<!\bза )\b(?!(?:боюсь|думаю|полагаю|надеюсь|дн[её]м|ему|всем|потому|почему|поэтому)\b)"
                       r"\w+(?:у|ю|[её]м|им)(?:сь|ся)?\b|\b(?:i'll|will|i can)\b", re.IGNORECASE)
 
+CLAUSE = re.compile(r'[,;—–]|\b(?:а|но|but)\b', re.IGNORECASE)
 WILL = re.compile(r"\b(?:i'll|will)\b", re.IGNORECASE)
 
 
@@ -3062,10 +3063,11 @@ def _refused(said: str, rest: str) -> bool:
     if re.fullmatch(r'\s*(?:(?:утром|дн[её]м|вечером|ночью|(?:до|после)\s+обеда|morning|afternoon|evening|night)\s+)?'
                     r'(?:я\s+)?(?:уже\s+|точно\s+)?', before, re.IGNORECASE):
         return True  # «завтра утром не смогу»: this very time
-    # «Пришлю договор завтра, но созвониться не смогу»: another matter is refused. A verb with a time of its own
-    # says nothing of this one: «Пришлю сегодня, а завтра созвониться не смогу»
-    promised = [v for p in (*PROMISE_VERBS, WILL) for v in p.finditer(said) if not NOT_AHEAD.search(said[:v.start()])]
-    if any(sum(len(p.findall(said[v.end():])) for p, _due, _day in PROMISE_TIMES) <= 1 for v in promised):
+    # «Пришлю договор завтра, но созвониться не смогу»: another matter is refused. The verb stands in the same part
+    # of the sentence, or in an earlier one that names no time: «Пришлю сегодня, а завтра созвониться не смогу»
+    part = max((c.end() for c in CLAUSE.finditer(said)), default=0)
+    if any(v.start() >= part or not any(p.search(said[:part]) for p, _due, _day in PROMISE_TIMES)
+           for p in (*PROMISE_VERBS, WILL) for v in p.finditer(said) if not NOT_AHEAD.search(said[:v.start()])):
         return False
     another_day = any(re.search(r'[,;—–-]\s*(?:а\s+|но\s+)?$', before[:t.start()]) for p, _due, _day in PROMISE_TIMES
                       for t in p.finditer(before))

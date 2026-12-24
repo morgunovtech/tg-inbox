@@ -3040,7 +3040,9 @@ def is_closer(text: str | None, kind: str | None = None) -> bool:
 
 # What makes a time or a verb no promise: «спасибо за сегодня», «не отвечу», «завтра не смогу», "not today".
 NOT_AHEAD = re.compile(r"(?:\bне|\bвчера|\bnot|n't|(?:\bспасибо|\bблагодар\w*|\bизвини\w*|\bпрости\w*|\bthank\w*|\bthx|\bsorry)"
-                       r"[^.,;!?…\n]*(?:,[^.,;!?…\n]*,)?[^.,;!?…\n]*\b(?:за|for))\s+$", re.IGNORECASE)
+                       r"(?:[^.,;!?…\n]*|\s*,[^.,;!?…\n]*,\s*)\b(?:за|for))\s+$", re.IGNORECASE)
+# How much of a sentence is read on each side: a text is somebody else's, and a long one must not hold the server
+PROMISE_WINDOW = 200
 # a refusal later in the same sentence («Завтра утром, к сожалению, не смогу»)…
 CANNOT = re.compile(r"\bне\s+(?:смогу|могу|успею|успеваю|получится|выйдет|буду)\b|\bi\s+(?:can't|cannot|won't)\b", re.IGNORECASE)
 # …unless something is promised before it: a verb in the first person («Завтра занесу, но остаться не смогу»),
@@ -3071,10 +3073,12 @@ def _said(pattern: re.Pattern, text: str) -> list[re.Match]:
     not as a refusal or a thank-you."""
     out = []
     for found in pattern.finditer(text):
-        rest = text[found.end():]
-        end = re.search(r'[.!?…\n]', rest)
-        if (end is None or end.group(0) != '?') and not NOT_AHEAD.search(text[:found.start()]) \
-                and not _refused(re.split(r'[.!?…\n]', text[:found.end()])[-1], rest[:end.start()] if end else rest):
+        end = re.search(r'[.!?…\n]', text[found.end():])
+        if end is not None and end.group(0) == '?':
+            continue
+        said = re.split(r'[.!?…\n]', text[max(0, found.start() - PROMISE_WINDOW):found.start()])[-1]
+        rest = text[found.end():][:end.start() if end else None][:PROMISE_WINDOW]
+        if not NOT_AHEAD.search(said) and not _refused(said + found.group(0), rest):
             out.append(found)
     return out
 

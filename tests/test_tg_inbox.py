@@ -5167,11 +5167,20 @@ class SaveDrafts(Flow):
 class Smaller(Flow):
     """Findings of the review for 1.19.0."""
 
+    def test_a_long_text_of_repeats_does_not_hold_the_server(self):
+        for words in ('спасибо ', 'завтра ', 'спасибо завтра ', 'спасибо, а, ', 'пришлю завтра не смогу ', 'спасибо за пришлю '):
+            text = (words * 4096)[:4080] + ' завтра не смогу'
+            start = time.process_time()
+            inbox.promise_in(text)
+            self.assertLess(time.process_time() - start, 2, words)
+
     def test_a_time_after_for_is_a_promise_unless_it_is_thanks(self):
         for said, word in (("I'll have the slides ready for tomorrow", 'tomorrow'), ('Сделаю за сегодня', 'сегодня'),
                            ('Завтра занесу документы, но остаться не смогу', 'завтра'), ('Завтра приеду, сегодня не смогу', 'завтра'),
                            ('Пришлю договор завтра, но созвониться не смогу', 'завтра'), ("I'll send it tomorrow but I can't call", 'tomorrow'),
                            ("Thanks, I'll have the slides ready for tomorrow", 'tomorrow'), ('Спасибо, сделаю за сегодня', 'сегодня'),
+                           ('Спасибо, Анна, сделаю за сегодня', 'сегодня'),
+                           ("Thanks, Anna, I'll have the slides ready for tomorrow", 'tomorrow'),
                            ('Пришлю договор сегодня, завтра утром не смогу', 'сегодня')):
             self.assertEqual(inbox.promise_in(said)[0], word, said)
 

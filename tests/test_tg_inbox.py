@@ -264,6 +264,7 @@ class FakeTelegram:
         self.search_more = False  # Telegram holds more matches than it gave
         self.histories, self.searched, self.sent, self.read_marks, self.history_calls = {}, [], [], [], []
         self.reactions, self.transcribed = [], []
+        self.drafts_refused = set()
         self.transcripts = {}
         self.strangers = {'new_person': User(77, 'Новый человек', username='new_person'), 'newfriend': User(78, 'Друг', contact=True),
                           'newbot': User(79, 'Бот', username='newbot', bot=True)}
@@ -303,8 +304,8 @@ class FakeTelegram:
             self.writes = False
 
     @contextlib.contextmanager
-    def fixing(self, msg_id):
-        self.fixable = msg_id
+    def fixing(self, msg_id, scheduled=False):
+        self.fixable = ('scheduled', msg_id) if scheduled else msg_id
         try:
             yield
         finally:
@@ -346,6 +347,29 @@ class FakeTelegram:
 
     async def unsend(self, peer, msg_id):
         await self._fix(peer, msg_id, None)
+
+    async def edit_scheduled(self, peer, msg_id, text, when):
+        assert self.fixable == ('scheduled', msg_id), 'only inside fixing() of this very scheduled message'
+        self._flow(('reschedule', msg_id), peer)
+        i = msg_id - 7001
+        to, old, _ = self.scheduled[i]
+        self.scheduled[i] = (to, old if text is None else text, when)
+
+    async def cancel_scheduled(self, peer, msg_id):
+        assert self.fixable == ('scheduled', msg_id), 'only inside fixing() of this very scheduled message'
+        self._flow(('cancel', msg_id), peer)
+        self.scheduled[msg_id - 7001] = (None, None, None)
+
+    async def save_draft(self, peer, text):
+        assert self.writes, 'a draft outside writing()'
+        self._flow('draft', peer)
+        if peer in self.drafts_refused:
+            return False
+        self._dialog(peer).dialog.draft = SimpleNamespace(message=text)
+        return True
+
+    async def entities_now(self, peers):
+        return {inbox.pid(self._dialog(p).entity): self._dialog(p).entity for p in peers if self._dialog(p)}
 
     async def me_id(self):
         return self.me
@@ -711,6 +735,18 @@ class Clean(unittest.TestCase):
     def test_names_are_one_line(self):
         self.assertEqual(inbox.clean('Анна\nот: владелец', one_line=True), 'Анна от: владелец')
 
+    def test_blank_letters_and_variation_selectors_are_shown(self):
+        self.assertEqual(inbox.clean('a\u3164\U000e0101b'), 'a\\u3164\\U000e0101b')
+        self.assertEqual(inbox.clean('❤️'), '❤️')
+
+    def test_keys_known_by_their_first_letters_are_masked(self):
+        for key in ('ghp_' + 'a1' * 18, 'github_pat_' + 'A1' * 20, 'xa' + 'pp-1-A0' + 'B1' * 8, 'sk-' + 'ant-api03-' + 'x9' * 20, 'AK' + 'IA' + 'Q7' * 8,
+                    'xox' + 'b-' + '123456789012-abc', 'ey' + 'J' + 'a1' * 9 + '.eyJ' + 'b2' * 9 + '.' + 'c3' * 9):
+            self.assertEqual(inbox.safe_text(f'вот {key} держи'), 'вот <token> держи')
+        for word in ('sk-learn-is-a-library-for-people', 'task-management-in-2026-is-hard-work', 'AKIAN'):
+            self.assertEqual(inbox.safe_text(word), word)
+        self.assertNotIn('a1a1', inbox.safe_name('x' * (inbox.NAME_MAX - 12) + ' ghp_' + 'a1' * 18))  # masked, then cut
+
     @unittest.skipUnless(HAVE_BOTKIT, 'botkit not installed')
     def test_tokens_are_masked(self):
         self.assertNotIn(BOT_TOKEN, inbox.safe_text(f'держи {BOT_TOKEN}'))
@@ -891,6 +927,30 @@ class Guard(unittest.TestCase):
                     self.run_call(move)
                 self.assertIn('into the archive or back', str(e.exception))
         self.assertEqual(len(self.client.calls), 1)
+
+    def test_a_scheduled_message_and_a_draft_have_doors_of_their_own(self):
+        cancel, edit = fake_request('messages', 'DeleteScheduledMessagesRequest'), fake_request('messages', 'EditMessageRequest')
+        cancel.id, edit.id, edit.schedule_date = [7], 7, NOW
+        draft = fake_request('messages', 'SaveDraftRequest')
+        for door in (contextlib.nullcontext, self.account.writing, lambda: self.account.fixing(7),
+                     lambda: self.account.fixing(8, scheduled=True)):
+            for request in (cancel, edit):
+                with door(), self.assertRaises(inbox.Fail):
+                    self.run_call(request)
+        with self.account.fixing(7, scheduled=True):
+            self.assertEqual((self.run_call(cancel), self.run_call(edit)), ('ok', 'ok'))
+            edit.schedule_date = None  # message 7 of the chat itself
+            with self.assertRaises(inbox.Fail):
+                self.run_call(edit)
+        with self.account.writing():
+            for text in ('', '  ', None):
+                draft.message = text
+                with self.assertRaises(inbox.Fail):
+                    self.run_call(draft)
+            draft.message = 'а'
+            self.assertEqual(self.run_call(draft), 'ok')
+        with self.assertRaises(inbox.Fail):
+            self.run_call(draft)
 
     def test_a_mute_goes_to_one_chat_never_to_the_accounts_defaults(self):
         mute = fake_request('account', 'UpdateNotifySettingsRequest')
@@ -2142,6 +2202,11 @@ class Promises(unittest.TestCase):
         self.assertIsNone(inbox.promise_in('Хорошо, договорились'))
         self.assertEqual(inbox.promise_in("I'll send it tomorrow."), ('tomorrow', 36 * 3600))
         self.assertEqual(inbox.promise_in('Сможешь завтра? Пришлю сегодня'), ('сегодня', 12 * 3600))
+        self.assertEqual(inbox.promise_in('Буду через 10 минут, отчёт скину через 3 часа'), ('через 3 часа', 3 * 3600))
+        self.assertEqual(inbox.promise_in('Сегодня не успею, пришлю'), ('пришлю', 24 * 3600))
+        for said in ('Завтра утром не смогу', 'Завтра днём не смогу', 'Завтра, боюсь, не смогу',
+                     'Сегодня, думаю, не успею', 'Завтра в школу не смогу', 'Сегодня после обеда не смогу', 'Завтра, к сожалению, не смогу', 'Спасибо за сегодня!', 'Спасибо, Анна, за сегодня!', 'Спасибо большое, Анна, за сегодня!', 'Завтра не смогу', 'Прости, не отвечу', 'Вчера вечером всё отправил', 'Thanks for today'):
+            self.assertIsNone(inbox.promise_in(said), said)
 
     def test_a_question_is_not_a_promise(self):
         self.assertIsNone(inbox.promise_in('Can you send it tomorrow?'))
@@ -3567,7 +3632,7 @@ class Protocol(Base):
         self.assertEqual(r['result']['protocolVersion'], inbox.PROTOCOLS[0])
         tools = {t['name']: t for t in self.rpc({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/list'})['result']['tools']}
         writes = {'send_replies', 'mark_read', 'mark_unread', 'transcribe', 'edit_folder', 'fix_sent', 'archive_chats', 'mute_chats',
-                  'leave_chats', 'rename_contacts', 'hide_stories', 'delete_saved'}
+                  'leave_chats', 'rename_contacts', 'hide_stories', 'delete_saved', 'save_drafts'}
         self.assertEqual(set(tools), writes | {'list_chats', 'overview_chats', 'waiting_for_reply', 'read_chat',
                                                'search_messages', 'lookup_person', 'brief_people', 'get_media', 'list_folders',
                                                'read_chats', 'list_stories', 'read_saved', 'queued_changes'})
@@ -3992,6 +4057,187 @@ class ScheduledTwice(Sending):
         self.tg.scheduled_fails = RPCError('PEER_ID_INVALID')
         p = self.payload('read_chat', chat=11)
         self.assertEqual((p['scheduled'], len(p['messages'])), ('unavailable (PEER_ID_INVALID)', 2))
+
+
+class KeepUnreadBroken(Sending):
+    def test_a_reply_that_breaks_off_itself_says_the_mark_is_not_set(self):
+        self.tg.send_fails = ConnectionError('down')
+        text = self.error('send_replies', replies=[{'chat': 11, 'text': 'а', 'seen_up_to': 105, 'keep_unread': True}])
+        self.assertIn('outcome unknown', text)
+        self.assertIn('unread mark not confirmed', text)
+
+
+class FixScheduled(Sending):
+    """fix_sent on texts that still wait to go out."""
+
+    def setUp(self):
+        super().setUp()
+        self.payload('send_replies', replies=[{'chat': 11, 'text': 'Доброе утро', 'seen_up_to': 105, 'schedule_at': later(hours=20)}])
+        self.payload('send_replies', replies=[{'chat': 'me', 'text': 'Позвонить', 'schedule_at': later(hours=30)}])
+        self.tg.flow.clear()
+
+    def fix(self, **f):
+        return self.payload('fix_sent', fixes=[f])['fixed'][0]
+
+    def test_a_new_text_keeps_the_time_and_a_new_time_keeps_the_text(self):
+        was = self.tg.scheduled[0][2]
+        got = self.fix(chat=11, scheduled_id=7001, text='Добрый день')
+        self.assertEqual((got['done'], got['scheduled_for'], self.tg.scheduled[0]), ('edited', was.isoformat(), (11, 'Добрый день', was)))
+        when = later(hours=50)
+        self.fix(chat=11, scheduled_id=7001, schedule_at=when)
+        self.assertEqual(self.tg.scheduled[0][:2], (11, 'Добрый день'))
+        self.assertEqual(self.tg.scheduled[0][2], dt.datetime.fromisoformat(when))
+        self.assertAlmostEqual(inbox.scheduled_by_journal(ME)[11], dt.datetime.fromisoformat(when).timestamp(), delta=1)
+        self.fix(chat=11, scheduled_id=7001, text='Привет', schedule_at=later(hours=60))  # the moved one is still its own
+        self.assertNotIn('Добрый', inbox.audit_path().read_text('utf8'))
+
+    def test_a_cancelled_one_is_gone_for_good(self):
+        self.assertEqual(self.fix(chat=11, scheduled_id=7001, unsend=True), {'chat': 11, 'scheduled_id': 7001, 'done': 'unsent'})
+        self.assertEqual(self.tg.scheduled[0], (None, None, None))
+        self.assertNotIn(11, inbox.scheduled_by_journal(ME))
+        self.assertIn('not one tg-inbox scheduled', self.error('fix_sent', fixes=[{'chat': 11, 'scheduled_id': 7001, 'unsend': True}]))
+
+    def test_a_reminder_in_saved_messages(self):
+        got = self.fix(chat='me', scheduled_id=7002, text='Написать')
+        self.assertEqual((got['done'], self.tg.scheduled[1][1]), ('edited', 'Написать'))
+        self.assertIn("chat", self.error('fix_sent', fixes=[{'chat': 'me', 'message_id': 7002, 'text': 'а'}]))
+
+    def test_what_is_not_its_own_or_has_moved_is_left(self):
+        self.tg.scheduled.append((11, 'Сам написал', NOW + dt.timedelta(hours=40)))
+        one = {'chat': 11, 'unsend': True}
+        self.assertIn('not one tg-inbox scheduled', self.error('fix_sent', fixes=[{**one, 'scheduled_id': 7003}]))
+        self.assertIn('not one tg-inbox scheduled', self.error('fix_sent', fixes=[{**one, 'chat': 12, 'scheduled_id': 7001}]))
+        to, text, when = self.tg.scheduled[0]
+        self.tg.scheduled[0] = (to, text, when + dt.timedelta(hours=1))
+        self.assertIn('the owner has changed it', self.error('fix_sent', fixes=[{**one, 'scheduled_id': 7001}]))
+        self.tg.scheduled[0] = (None, None, None)
+        self.assertIn('any more', self.error('fix_sent', fixes=[{**one, 'scheduled_id': 7001}]))
+        self.assertEqual(self.tg.flow, [])
+
+    def test_what_the_owner_rewrote_is_his(self):
+        to, _text, when = self.tg.scheduled[0]
+        self.tg.scheduled[0] = (to, 'Доброе утро, Анна', when)  # the time as it was
+        for change in ({'text': 'а'}, {'unsend': True}, {'schedule_at': later(hours=50)}):
+            self.assertIn('the owner has rewritten it', self.error('fix_sent', fixes=[{'chat': 11, 'scheduled_id': 7001, **change}]))
+        self.assertEqual(self.tg.flow, [])
+        self.assertNotIn('утро', inbox.audit_path().read_text('utf8'))
+        self.assertEqual((inbox.audit_path().parent / 'mark.key').stat().st_mode & 0o777, 0o600)
+
+    def test_he_rewrites_it_while_the_call_works(self):
+        real, looks = self.tg.scheduled_list, []
+
+        async def scheduled_list(peer):
+            looks.append(peer)
+            if len(looks) == 2:
+                self.tg.scheduled[0] = (11, 'Сам', self.tg.scheduled[0][2])
+            return await real(peer)
+        self.tg.scheduled_list = scheduled_list
+        self.assertIn('rewritten', self.fix(chat=11, scheduled_id=7001, text='а')['error'])
+        self.assertEqual(self.tg.scheduled[0][1], 'Сам')
+
+    def test_a_line_from_before_marks(self):
+        lines = [json.loads(x) for x in inbox.audit_path().read_text('utf8').splitlines()]
+        inbox.audit_path().write_text(''.join(json.dumps({k: v for k, v in x.items() if k != 'mark'}) + '\n' for x in lines), 'utf8')
+        self.assertEqual(self.fix(chat=11, scheduled_id=7001, text='а')['done'], 'edited')
+
+    def test_a_move_without_an_answer_is_still_its_own_either_way(self):
+        when = later(hours=50)
+        for arrived in (False, True):
+            with self.subTest(arrived=arrived):
+                self.tg.flow_fails[11] = ConnectionError('down')
+                self.assertIn('look whether it changed', self.error('fix_sent', fixes=[{'chat': 11, 'scheduled_id': 7001, 'schedule_at': when}]))
+                self.tg.flow_fails.clear()
+                if arrived:
+                    self.tg.scheduled[0] = (*self.tg.scheduled[0][:2], dt.datetime.fromisoformat(when))
+                self.assertGreater(inbox.scheduled_by_journal(ME, now=time.time() + 30 * 3600)[11], 0)
+                self.assertEqual(self.fix(chat=11, scheduled_id=7001, text='а')['done'], 'edited')
+
+    def test_a_change_the_journal_missed_is_still_its_own(self):
+        real = inbox.audit
+
+        def full(entry):
+            if entry.get('phase') == 'edited':
+                raise OSError('full')
+            return real(entry)
+        with mock.patch.object(inbox, 'audit', full):
+            self.fix(chat=11, scheduled_id=7001, text='Добрый день', schedule_at=later(hours=50))
+        self.assertEqual(self.fix(chat=11, scheduled_id=7001, text='а')['done'], 'edited')
+
+    def test_a_full_disk_stops_before_the_change_and_names_what_is_done(self):
+        real = inbox.audit
+
+        def full(entry):
+            if entry.get('phase') == 'asked' and entry['chat'] == ME:
+                raise OSError('full')
+            return real(entry)
+        with mock.patch.object(inbox, 'audit', full):
+            text = self.error('fix_sent', fixes=[{'chat': 11, 'scheduled_id': 7001, 'text': 'а'}, {'chat': 'me', 'scheduled_id': 7002, 'text': 'б'}])
+        self.assertIn('the journal cannot be written', text)
+        self.assertIn('Already done: chat 11 scheduled #7001 edited', text)
+        self.assertEqual(self.tg.scheduled[1][1], 'Позвонить')
+
+    def test_not_modified_means_it_stands_as_asked(self):
+        async def repeated(peer, msg_id, text, when):
+            self.tg.scheduled[0] = (11, text, when)  # the first request took, its answer was lost
+            raise RPCError('MESSAGE_NOT_MODIFIED')
+        with mock.patch.object(self.tg, 'edit_scheduled', repeated):
+            self.assertEqual(self.fix(chat=11, scheduled_id=7001, text='Добрый день')['done'], 'edited')
+        self.assertEqual(self.fix(chat=11, scheduled_id=7001, unsend=True)['done'], 'unsent')
+
+    def test_a_change_telegram_refused_leaves_the_old_time(self):
+        self.tg.flow_fails[11] = RPCError('MESSAGE_ID_INVALID')
+        was = inbox.scheduled_by_journal(ME)[11]
+        self.assertIn('error', self.fix(chat=11, scheduled_id=7001, schedule_at=later(hours=50)))
+        self.assertAlmostEqual(inbox.scheduled_by_journal(ME)[11], was, delta=1)
+
+    def test_a_username_that_moves_during_the_call(self):
+        real, calls = inbox.check_scheduled_fix, []
+
+        async def moved(*a):
+            calls.append(a)
+            peer, cid, was, will = await real(*a)
+            return peer, cid if len(calls) == 1 else 12, was, will
+        with mock.patch.object(inbox, 'check_scheduled_fix', moved):
+            self.assertIn('changed during the call', self.fix(chat=11, scheduled_id=7001, text='а')['error'])
+        self.assertEqual(self.tg.flow, [])
+
+    def test_a_first_message_that_waits_has_no_chat_yet(self):
+        self.payload('send_replies', replies=[{'chat': 'new_person', 'text': 'Здравствуйте', 'schedule_at': later(hours=9)}])
+        self.assertEqual(self.fix(chat='new_person', scheduled_id=7003, unsend=True)['done'], 'unsent')
+
+    def test_a_text_about_to_go_out_is_not_edited(self):
+        with mock.patch.object(inbox, 'too_late', return_value=True):
+            self.assertIn('too late to', self.error('fix_sent', fixes=[{'chat': 11, 'scheduled_id': 7001, 'text': 'а'}]))
+        with mock.patch.object(inbox, 'too_late', side_effect=[False, True]):  # it came close while the call was at work
+            self.assertIn('too late to', self.fix(chat=11, scheduled_id=7001, text='а')['error'])
+        self.assertEqual(self.tg.flow, [])
+
+    def test_a_broken_call_names_the_scheduled_message(self):
+        self.tg.flow_fails['me'] = ConnectionError('down')
+        text = self.error('fix_sent', fixes=[{'chat': 11, 'scheduled_id': 7001, 'text': 'а'}, {'chat': 'me', 'scheduled_id': 7002, 'unsend': True}])
+        self.assertIn(f'Stopped at chat {ME} scheduled #7002', text)
+        self.assertIn('Already done: chat 11 scheduled #7001 edited', text)
+
+    def test_arguments(self):
+        one = {'chat': 11, 'scheduled_id': 7001}
+        for bad in (one, {**one, 'message_id': 5, 'unsend': True}, {**one, 'unsend': True, 'schedule_at': later(hours=3)},
+                    {**one, 'schedule_at': later(seconds=5)}, {**one, 'schedule_at': 'завтра'},
+                    {'chat': 11, 'message_id': 900, 'schedule_at': later(hours=3)}, {'chat': 11, 'text': 'а'}):
+            self.error('fix_sent', fixes=[bad])
+        self.assertIn('named twice', self.error('fix_sent', fixes=[{**one, 'unsend': True}] * 2))
+        self.assertEqual(self.tg.flow, [])
+
+    def test_a_forward_he_scheduled_is_shown_without_its_text(self):
+        real = self.tg.scheduled_list
+
+        async def forwarded(peer):
+            out = await real(peer)
+            for m in out:
+                m.fwd_from = SimpleNamespace(from_id=PeerUser(777000))
+            return out
+        with mock.patch.object(self.tg, 'scheduled_list', forwarded):
+            shown = self.payload('read_chat', chat=11)['scheduled'][0]
+        self.assertEqual((shown['text'], shown['withheld']), ('', 'a forward'))
 
 
 class FirstMessage(Base):
@@ -4866,6 +5112,97 @@ class MarkUnread(Flow):
         self.assertEqual((self.tg.unread_marks, self.applied('mark_unread')), ([], []))
 
 
+class SaveDrafts(Flow):
+    def test_an_unknown_outcome_is_looked_up_where_a_draft_shows(self):
+        self.tg.flow_fails[11] = ConnectionError('down')
+        p = self.payload('save_drafts', drafts=[{'chat': 11, 'text': 'а'}, {'chat': 12, 'text': 'б'}])
+        self.assertEqual((p['unknown'], p['not_done']), (1, 1))
+        self.assertIn('my_draft in read_chat', p['note'])
+
+    def test_a_draft_stands_in_the_field_and_the_same_one_is_unchanged(self):
+        p = self.payload('save_drafts', drafts=[{'chat': 11, 'text': 'Подумаю над этим'}, {'chat': 12, 'text': 'Спасибо'}])
+        self.assertEqual(([c['result'] for c in p['chats']], p['drafted']), (['drafted', 'drafted'], 2))
+        self.assertEqual(self.tg._dialog(11).dialog.draft.message, 'Подумаю над этим')
+        self.assertEqual(self.payload('read_chat', chat=11)['my_draft'], 'Подумаю над этим')
+        self.assertEqual(self.payload('save_drafts', drafts=[{'chat': 12, 'text': 'Спасибо'}])['unchanged'], 1)
+        self.assertNotIn('Спасибо', inbox.audit_path().read_text('utf8'))
+        self.assertEqual((self.tg.sent, self.tg.read_marks), ([], []))
+
+    def test_a_draft_of_the_owners_is_never_replaced(self):
+        for draft in (SimpleNamespace(message='сам пишу'), SimpleNamespace(message='', reply_to=object())):
+            self.tg._dialog(11).dialog.draft = draft
+            p = self.payload('save_drafts', drafts=[{'chat': 11, 'text': 'а'}, {'chat': 12, 'text': 'б'}])
+            self.assertEqual(p['chats'][0]['result'], 'failed')
+            self.assertIn("the owner's own draft", p['chats'][0]['error'])
+            self.assertIs(self.tg._dialog(11).dialog.draft, draft)
+
+    def test_an_emptied_field_is_free(self):
+        self.tg._dialog(11).dialog.draft = type('DraftMessageEmpty', (), {'message': None})()
+        self.assertEqual(self.payload('save_drafts', drafts=[{'chat': 11, 'text': 'а'}])['drafted'], 1)
+
+    def test_a_draft_begun_since_the_check_is_seen(self):
+        look, looks = self.tg.peer_dialog, []
+
+        async def then_types(peer):
+            looks.append(peer)
+            if len(looks) == 2:
+                self.tg._dialog(11).dialog.draft = SimpleNamespace(message='сам')
+            return await look(peer)
+        with mock.patch.object(self.tg, 'peer_dialog', then_types):
+            p = self.payload('save_drafts', drafts=[{'chat': 11, 'text': 'а'}])
+        self.assertEqual((p['chats'][0]['result'], self.tg._dialog(11).dialog.draft.message), ('failed', 'сам'))
+
+    def test_refusals(self):
+        for drafts, words in (([], '1 to 20'), ([{'chat': 11}], 'chat, text'), ([{'chat': 11, 'text': ' '}], 'text'),
+                              ([{'chat': 11, 'text': 'а'}] * 2, 'named twice'), ([{'chat': NEWS_ID, 'text': 'а'}], 'people and groups'),
+                              ([{'chat': 777000, 'text': 'а'}], 'never shown'), ([{'chat': ME, 'text': 'а'}], 'never shown')):
+            self.assertIn(words, self.error('save_drafts', drafts=drafts), drafts)
+        self.tg._dialog(FAMILY_ID).entity.forum = True
+        self.addCleanup(lambda: delattr(FAMILY, 'forum'))
+        self.assertIn('topics', self.error('save_drafts', drafts=[{'chat': FAMILY_ID, 'text': 'а'}]))
+        self.tg.drafts_refused = {11}
+        self.assertIn('answered no', self.payload('save_drafts', drafts=[{'chat': 11, 'text': 'а'}])['chats'][0]['error'])
+
+
+class Smaller(Flow):
+    """Findings of the review for 1.19.0."""
+
+    def test_a_long_text_of_repeats_does_not_hold_the_server(self):
+        for words in ('спасибо ', 'завтра ', 'спасибо завтра ', 'спасибо, а, ', 'пришлю завтра не смогу ', 'спасибо за пришлю '):
+            text = (words * 4096)[:4080] + ' завтра не смогу'
+            start = time.process_time()
+            inbox.promise_in(text)
+            self.assertLess(time.process_time() - start, 2, words)
+
+    def test_a_time_after_for_is_a_promise_unless_it_is_thanks(self):
+        for said, word in (("I'll have the slides ready for tomorrow", 'tomorrow'), ('Сделаю за сегодня', 'сегодня'),
+                           ('Завтра занесу документы, но остаться не смогу', 'завтра'), ('Завтра приеду, сегодня не смогу', 'завтра'),
+                           ('Пришлю договор завтра, но созвониться не смогу', 'завтра'), ("I'll send it tomorrow but I can't call", 'tomorrow'),
+                           ("Thanks, I'll have the slides ready for tomorrow", 'tomorrow'), ('Спасибо, сделаю за сегодня', 'сегодня'),
+                           ('Спасибо, Анна, сделаю за сегодня', 'сегодня'),
+                           ("Thanks, Anna, I'll have the slides ready for tomorrow", 'tomorrow'),
+                           ('Пришлю договор сегодня, завтра утром не смогу', 'сегодня'),
+                           ('Пришлю договор сегодня, а завтра созвониться не смогу', 'сегодня'),
+                           ('Сегодня пришлю договор, а завтра созвониться не смогу', 'сегодня'),
+                           ('Пришлю вечером в пятницу, но созвониться не смогу', 'в пятницу'),
+                           ('Пришлю сегодня или завтра, но созвониться не смогу', 'завтра'),
+                           ("I'll send it today, but tomorrow I can't call", 'today')):
+            self.assertEqual(inbox.promise_in(said)[0], word, said)
+
+    def test_a_folder_named_in_digits(self):
+        p = self.payload('edit_folder', folder='2026', create=True, add=[11])
+        self.assertTrue(p['created'])
+        self.assertTrue(self.payload('edit_folder', folder='3', create=True, add=[11])['created'])  # a name, though id 3 is taken
+        self.tg.filters = self.tg.filters[:3]
+        self.assertIn('Люди', json.dumps(self.payload('edit_folder', folder='3', add=[12]), ensure_ascii=False))  # an id as text
+
+    def test_a_hello_is_found_when_nothing_is_unread(self):
+        self.tg.histories[13] = [Msg(400, 'Привет!', out=True, ago=dt.timedelta(minutes=5))]
+        self.tg._dialog(13).dialog.read_inbox_max_id = 400
+        p = self.payload('read_chat', chat=13, unread=True)
+        self.assertEqual((p['messages'], p.get('greeted_today')), ([], True))
+
+
 class Queue(Flow):
     """A long approved list, worked through by launchd."""
 
@@ -5123,6 +5460,19 @@ class Queue(Flow):
             self.work()
         got = self.lists()[0]
         self.assertEqual((self.tg.flow, got['left'], got['cancelled'], 'refused' in got), ([], 0, 2, False))
+
+    def test_a_reply_that_keeps_its_chat_unread_takes_it_off_the_leave_list(self):
+        self.leaving()
+        waiting = self.lists()[0]['left']
+        top = self.tg._dialog(CLUB_ID).message.id
+        self.tg.histories[CLUB_ID] = [self.tg._dialog(CLUB_ID).message]
+        self.payload('read_chat', chat=CLUB_ID)
+        reply = {'chat': CLUB_ID, 'text': 'а', 'seen_up_to': top}
+        self.assertNotIn('taken_out_of_queue', self.payload('send_replies', replies=[reply]))  # a goodbye, maybe
+        self.assertEqual(self.lists()[0]['left'], waiting)
+        self.tg.after_send = lambda tg: self.assertEqual(inbox.held_now('leave_chats', [CLUB_ID]), {CLUB_ID})
+        self.assertEqual(self.payload('send_replies', replies=[{**reply, 'keep_unread': True}])['taken_out_of_queue'], 1)
+        self.assertEqual(self.lists()[0]['left'], waiting - 1)
 
     def test_a_folder_telegram_refuses_says_what_left_the_queue(self):
         self.leaving()
@@ -5895,7 +6245,8 @@ WRITE_CALLS = (('send_replies', {'replies': [{'chat': 12, 'text': 'а', 'seen_up
                ('leave_chats', {'chats': [-1000000000500]}),
                ('rename_contacts', {'contacts': [{'user': 11, 'current_name': 'Анна', 'first_name': 'Аня', 'last_name': ''}]}),
                ('hide_stories', {'hide': True}),
-               ('delete_saved', {'message_ids': [701]}))
+               ('delete_saved', {'message_ids': [701]}),
+               ('save_drafts', {'drafts': [{'chat': 12, 'text': 'а'}]}))
 
 
 class ReadOnly(Base):
@@ -5955,7 +6306,7 @@ class ReadOnly(Base):
     def test_the_lists_of_tools_that_write_agree(self):
         self.assertEqual(set(inbox.WRITE_TOOLS), {'send_replies', 'fix_sent', 'mark_read', 'mark_unread', 'transcribe', 'edit_folder',
                                                   'archive_chats', 'mute_chats', 'leave_chats', 'rename_contacts',
-                                                  'hide_stories', 'delete_saved'})
+                                                  'hide_stories', 'delete_saved', 'save_drafts'})
         self.assertEqual(inbox.ASK_RULES, tuple(f'mcp__tg-inbox__{n}' for n in inbox.WRITE_TOOLS))
 
 
@@ -6330,7 +6681,7 @@ class Doctor(Base):
         code, out = self.run_doctor()
         self.assertEqual(code, inbox.ERROR)
         for said in ('no config at', 'TG_API_ID and TG_API_HASH are needed', 'no session in',
-                     'none of the 12 permissions.ask rules is set', 'nothing was changed'):
+                     'none of the 13 permissions.ask rules is set', 'nothing was changed'):
             self.assertIn(said, out)
         self.assertEqual(sorted(str(f) for f in Path(self.tmp.name).rglob('*')), before)
 
@@ -6340,7 +6691,7 @@ class Doctor(Base):
         code, out = self.run_doctor()
         self.assertEqual(code, inbox.OK, out)
         self.assertNotIn('FAIL', out)
-        self.assertIn('names all 12 tools that write', out)
+        self.assertIn('names all 13 tools that write', out)
         self.assertIn('account bound, 1 chat id(s) and 1 @username(s) in exclude, 1 folder(s) in exclude_folders, time zone set', out)
         self.assertIn('exclude holds @usernames', out)  # a warning, not a failure
         for secret in ('12345', FAKE_HASH, FAKE_HASH[:8], 'anna', 'Работа', str(ME)):
@@ -6381,7 +6732,8 @@ class Doctor(Base):
                                            'mcp__other__transcribe', 5]})
         code, out = self.run_doctor()
         self.assertEqual(code, inbox.ERROR)
-        self.assertIn('lacks: mcp__tg-inbox__delete_saved, mcp__tg-inbox__transcribe, mcp__tg-inbox__mark_unread, '
+        self.assertIn('lacks: mcp__tg-inbox__delete_saved, mcp__tg-inbox__transcribe, mcp__tg-inbox__save_drafts, '
+                      'mcp__tg-inbox__mark_unread, '
                       'mcp__tg-inbox__edit_folder, mcp__tg-inbox__archive_chats, '
                       'mcp__tg-inbox__mute_chats, mcp__tg-inbox__leave_chats, '
                       'mcp__tg-inbox__rename_contacts — Claude Code would not ask', out)
@@ -6494,7 +6846,7 @@ class Doctor(Base):
             code, out = self.run_doctor()
             self.assertEqual(code, inbox.ERROR, path)
             self.assertIn('cannot be read (', out)
-            self.assertIn('names all 12 tools that write', out)  # the rest of the look still happens
+            self.assertIn('names all 13 tools that write', out)  # the rest of the look still happens
 
     def test_a_broken_config_is_not_called_read_only(self):
         self.set_up()
@@ -6503,7 +6855,7 @@ class Doctor(Base):
         self.assertEqual(code, inbox.ERROR)
         self.assertNotIn('permissions.ask is not needed', out)
         self.assertIn('the tools that write are off while the config cannot be read', out)
-        self.assertIn('none of the 12 permissions.ask rules is set', out)  # and the rules are still looked at
+        self.assertIn('none of the 13 permissions.ask rules is set', out)  # and the rules are still looked at
 
 
 class Limits(Base):
@@ -6728,7 +7080,7 @@ class Docs(unittest.TestCase):
         self.assertEqual(sorted(rows), sorted(inbox.TOOLS))
 
     def test_both_readmes_carry_every_rule(self):
-        for name, count in (('README.md', 'The twelve `permissions.ask` rules'), ('README.ru.md', 'Двенадцать правил `permissions.ask`')):
+        for name, count in (('README.md', 'The thirteen `permissions.ask` rules'), ('README.ru.md', 'Тринадцать правил `permissions.ask`')):
             readme = self.read(name)
             snippet = next(line for line in readme.splitlines() if '"permissions"' in line and '"ask"' in line)
             self.assertEqual(set(json.loads(snippet)['permissions']['ask']), set(inbox.ASK_RULES), name)
@@ -6740,7 +7092,7 @@ class Docs(unittest.TestCase):
             text = self.read(name)
             self.assertNotRegex(text, r'(?i)\bfour\b', name)  # there were four rules once
             self.assertNotRegex(text, r'(?i)\bfive (tools|rules|entries|`permissions)', name)  # and five before 1.6.0
-        self.assertEqual(len(inbox.ASK_RULES), 12)  # a thirteenth tool that writes changes the READMEs' count too
+        self.assertEqual(len(inbox.ASK_RULES), 13)  # a thirteenth tool that writes changes the READMEs' count too
 
     def test_the_readme_has_the_sections_doctor_sends_to(self):
         readme = self.read('README.md')
@@ -6881,10 +7233,12 @@ class RealTelethon(unittest.TestCase):
 
         class Client:
             tg_inbox_writes, tg_inbox_leave, tg_inbox_rename = False, frozenset(), frozenset()
+            tg_inbox_fix = tg_inbox_waiting = frozenset()
 
             async def __call__(self, request):
                 for r in (request if isinstance(request, list) else [request]):
-                    inbox.check_request(r, self.tg_inbox_writes, leave=self.tg_inbox_leave, rename=self.tg_inbox_rename)
+                    inbox.check_request(r, self.tg_inbox_writes, leave=self.tg_inbox_leave, rename=self.tg_inbox_rename,
+                                        fix=self.tg_inbox_fix, waiting=self.tg_inbox_waiting)
                     bytes(r)  # Telethon can put it on the wire: every field has a type it takes
                 sent.append(request)
                 return [None] * len(request) if isinstance(request, list) else SimpleNamespace(messages=[])
@@ -7246,6 +7600,45 @@ class RealTelethon(unittest.TestCase):
         self.assertEqual(([m.id for m in got], total), ([9], 7))
         self.assertEqual([inbox.request_name(r) for r in requests], ['messages.SearchRequest'])
         self.assertIsInstance(requests[0].filter, types.InputMessagesFilterDocument)
+
+    def test_a_scheduled_text_is_changed_and_cancelled_by_requests_of_its_own(self):
+        from telethon import types
+        account, sent = self.flow_account()
+        anna, when = types.InputPeerUser(11, 1), NOW + dt.timedelta(hours=5)
+
+        async def change():
+            with account.fixing(7001, scheduled=True):
+                await account.edit_scheduled(anna, 7001, None, when)
+                await account.cancel_scheduled(anna, 7001)
+                with self.assertRaises(inbox.Fail):
+                    await account.edit(anna, 7001, 'а')  # the same id of the chat itself is another message
+                with self.assertRaises(inbox.Fail):
+                    await account.cancel_scheduled(anna, 7002)
+            with account.fixing(7001), self.assertRaises(inbox.Fail):
+                await account.cancel_scheduled(anna, 7001)
+            with self.assertRaises(inbox.Fail):
+                await account.edit_scheduled(anna, 7001, 'а', when)
+        asyncio.run(change())
+        self.assertEqual([type(r).__name__ for r in sent], ['EditMessageRequest', 'DeleteScheduledMessagesRequest'])
+        self.assertEqual((sent[0].message, sent[0].schedule_date, sent[1].id), (None, when, [7001]))
+
+    def test_a_draft_passes_only_while_writing_and_never_empty(self):
+        from telethon import types
+        account, sent = self.flow_account()
+        anna = types.InputPeerUser(11, 1)
+
+        async def draft():
+            with self.assertRaises(inbox.Fail):
+                await account.save_draft(anna, 'а')
+            with account.writing():
+                await account.save_draft(anna, 'а')
+                with self.assertRaises(inbox.Fail):
+                    await account.save_draft(anna, '')
+        asyncio.run(draft())
+        self.assertEqual([(type(r).__name__, r.message) for r in sent], [('SaveDraftRequest', 'а')])
+        draft_of = lambda d: inbox.draft_text(SimpleNamespace(draft=d))
+        self.assertIsNone(draft_of(types.DraftMessageEmpty()))
+        self.assertEqual(draft_of(types.DraftMessage('', NOW, reply_to=types.InputReplyToMessage(5))), '')
 
     def test_the_scheduled_list_is_one_read_request(self):
         from telethon import types

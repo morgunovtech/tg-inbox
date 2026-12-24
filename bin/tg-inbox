@@ -3040,7 +3040,7 @@ def is_closer(text: str | None, kind: str | None = None) -> bool:
 
 # What makes a time or a verb no promise: «спасибо за сегодня», «не отвечу», «завтра не смогу», "not today".
 NOT_AHEAD = re.compile(r"(?:\bне|\bвчера|\bnot|n't|(?:\bспасибо|\bблагодар\w*|\bизвини\w*|\bпрости\w*|\bthank\w*|\bthx|\bsorry)"
-                       r"[^.,;!?…\n]*\b(?:за|for))\s+$", re.IGNORECASE)
+                       r"[^.,;!?…\n]*(?:,[^.,;!?…\n]*,)?[^.,;!?…\n]*\b(?:за|for))\s+$", re.IGNORECASE)
 # a refusal later in the same sentence («Завтра утром, к сожалению, не смогу»)…
 CANNOT = re.compile(r"\bне\s+(?:смогу|могу|успею|успеваю|получится|выйдет|буду)\b|\bi\s+(?:can't|cannot|won't)\b", re.IGNORECASE)
 # …unless something is promised before it: a verb in the first person («Завтра занесу, но остаться не смогу»),
@@ -3055,8 +3055,9 @@ def _refused(said: str, rest: str) -> bool:
     if no is None:
         return False
     before = rest[:no.start()]
-    if re.fullmatch(r'\s*(?:я\s+)?(?:уже\s+|точно\s+)?', before, re.IGNORECASE):
-        return True
+    if re.fullmatch(r'\s*(?:(?:утром|дн[её]м|вечером|ночью|(?:до|после)\s+обеда|morning|afternoon|evening|night)\s+)?'
+                    r'(?:я\s+)?(?:уже\s+|точно\s+)?', before, re.IGNORECASE):
+        return True  # «завтра утром не смогу»: this very time
     if any(not NOT_AHEAD.search(said[:v.start()]) for p in PROMISE_VERBS for v in p.finditer(said)) \
             or re.search(r"\b(?:i'll|will)\b", said, re.IGNORECASE):
         return False  # «Пришлю договор завтра, но созвониться не смогу»: another matter is refused
@@ -4217,9 +4218,17 @@ async def t_fix_sent(ctx: Ctx, fixes: list) -> dict:
                 when = will[0]
                 line |= state(will)
                 if not f['unsend']:  # first the journal: a change it does not know would look like the owner's
-                    audit({'tool': 'fix_sent', 'phase': 'asked', **line})
+                    try:
+                        audit({'tool': 'fix_sent', 'phase': 'asked', **line})
+                    except OSError:
+                        raise Fail(ERROR, 'the journal cannot be written, and without it the change is not made') from None
             asked = True
-            await change(peer, msg_id, f, when)
+            try:
+                await change(peer, msg_id, f, when)
+            except Exception as e:
+                # it stands as asked: Telethon repeats a request whose answer was lost, and the first one took
+                if when is None or f['unsend'] or telegram_code(e) != 'MESSAGE_NOT_MODIFIED':
+                    raise
         except Exception as e:  # noqa: BLE001 — sorted: one message's refusal, or the whole call stops
             if asked and when is not None and not f['unsend'] and not_applied(e):
                 audit_quietly({'tool': 'fix_sent', 'phase': 'kept', **line, **state(was)})

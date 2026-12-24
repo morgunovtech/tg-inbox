@@ -2205,7 +2205,7 @@ class Promises(unittest.TestCase):
         self.assertEqual(inbox.promise_in('Буду через 10 минут, отчёт скину через 3 часа'), ('через 3 часа', 3 * 3600))
         self.assertEqual(inbox.promise_in('Сегодня не успею, пришлю'), ('пришлю', 24 * 3600))
         for said in ('Завтра утром не смогу', 'Завтра днём не смогу', 'Завтра, боюсь, не смогу',
-                     'Сегодня, думаю, не успею', 'Завтра в школу не смогу', 'Сегодня после обеда не смогу', 'Завтра, к сожалению, не смогу', 'Спасибо за сегодня!', 'Завтра не смогу', 'Прости, не отвечу', 'Вчера вечером всё отправил', 'Thanks for today'):
+                     'Сегодня, думаю, не успею', 'Завтра в школу не смогу', 'Сегодня после обеда не смогу', 'Завтра, к сожалению, не смогу', 'Спасибо за сегодня!', 'Спасибо, Анна, за сегодня!', 'Завтра не смогу', 'Прости, не отвечу', 'Вчера вечером всё отправил', 'Thanks for today'):
             self.assertIsNone(inbox.promise_in(said), said)
 
     def test_a_question_is_not_a_promise(self):
@@ -4163,6 +4163,27 @@ class FixScheduled(Sending):
             self.fix(chat=11, scheduled_id=7001, text='Добрый день', schedule_at=later(hours=50))
         self.assertEqual(self.fix(chat=11, scheduled_id=7001, text='а')['done'], 'edited')
 
+    def test_a_full_disk_stops_before_the_change_and_names_what_is_done(self):
+        real = inbox.audit
+
+        def full(entry):
+            if entry.get('phase') == 'asked' and entry['chat'] == ME:
+                raise OSError('full')
+            return real(entry)
+        with mock.patch.object(inbox, 'audit', full):
+            text = self.error('fix_sent', fixes=[{'chat': 11, 'scheduled_id': 7001, 'text': 'а'}, {'chat': 'me', 'scheduled_id': 7002, 'text': 'б'}])
+        self.assertIn('the journal cannot be written', text)
+        self.assertIn('Already done: chat 11 scheduled #7001 edited', text)
+        self.assertEqual(self.tg.scheduled[1][1], 'Позвонить')
+
+    def test_not_modified_means_it_stands_as_asked(self):
+        async def repeated(peer, msg_id, text, when):
+            self.tg.scheduled[0] = (11, text, when)  # the first request took, its answer was lost
+            raise RPCError('MESSAGE_NOT_MODIFIED')
+        with mock.patch.object(self.tg, 'edit_scheduled', repeated):
+            self.assertEqual(self.fix(chat=11, scheduled_id=7001, text='Добрый день')['done'], 'edited')
+        self.assertEqual(self.fix(chat=11, scheduled_id=7001, unsend=True)['done'], 'unsent')
+
     def test_a_change_telegram_refused_leaves_the_old_time(self):
         self.tg.flow_fails[11] = RPCError('MESSAGE_ID_INVALID')
         was = inbox.scheduled_by_journal(ME)[11]
@@ -5150,7 +5171,8 @@ class Smaller(Flow):
         for said, word in (("I'll have the slides ready for tomorrow", 'tomorrow'), ('Сделаю за сегодня', 'сегодня'),
                            ('Завтра занесу документы, но остаться не смогу', 'завтра'), ('Завтра приеду, сегодня не смогу', 'завтра'),
                            ('Пришлю договор завтра, но созвониться не смогу', 'завтра'), ("I'll send it tomorrow but I can't call", 'tomorrow'),
-                           ("Thanks, I'll have the slides ready for tomorrow", 'tomorrow'), ('Спасибо, сделаю за сегодня', 'сегодня')):
+                           ("Thanks, I'll have the slides ready for tomorrow", 'tomorrow'), ('Спасибо, сделаю за сегодня', 'сегодня'),
+                           ('Пришлю договор сегодня, завтра утром не смогу', 'сегодня')):
             self.assertEqual(inbox.promise_in(said)[0], word, said)
 
     def test_a_folder_named_in_digits(self):

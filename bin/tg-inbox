@@ -3060,9 +3060,9 @@ WILL = re.compile(r"\b(?:i'll|will)\b", re.IGNORECASE)
 
 def _refused(ahead: str, word: str, rest: str) -> bool:
     """Whether what follows a time or a verb, `word`, in its sentence takes it back; `ahead` is the sentence up to it."""
-    start = max([0, *(c.end() for c in CLAUSE.finditer(ahead))])
-    if (no := CANNOT.search(ahead, start)) and not any(PROMISED.finditer(ahead, no.end())):
-        return True  # «Не смогу сегодня, но пришлю договор»
+    if (any(not ahead[c.end():].strip() for c in CANNOT.finditer(ahead))
+            and not any(p.fullmatch(word) for p in (*PROMISE_VERBS, WILL))):
+        return True  # «Не смогу сегодня, но пришлю договор»: a time right after the refusal; «Не могу, напишу» is a promise
     no = CANNOT.search(rest)
     if no is None:
         return False

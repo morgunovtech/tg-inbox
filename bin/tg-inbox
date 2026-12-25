@@ -3055,19 +3055,11 @@ CLAUSE = re.compile(r'[,;—–]|\b(?:а|но|but)\b', re.IGNORECASE)
 BUT = re.compile(r'\b(?:а|но)\s+(?:я\s+)?(?P<matter>\w+(?:ть|ти|чь)(?:ся|сь)?\b[^,;—–]*)?$', re.IGNORECASE)
 INFINITIVE = re.compile(r'\s*\b\w+(?:ть|ти|чь)(?:ся|сь)?\b', re.IGNORECASE)
 WISH = re.compile(r'\b(?:хочу|хотим|планиру\w+|собира\w+|постараюсь|могу|смогу)\b', re.IGNORECASE)
-APART = re.compile(r'\s-\s|[()]')  # what else people put between two parts of a sentence
 WILL = re.compile(r"\b(?:i'll|will)\b", re.IGNORECASE)
 
 
 def _refused(ahead: str, word: str, rest: str) -> bool:
     """Whether what follows a time or a verb, `word`, in its sentence takes it back; `ahead` is the sentence up to it."""
-    verbs = (*PROMISE_VERBS, WILL)
-    if not any(p.fullmatch(word) or p.match(rest.lstrip()) for p in verbs):
-        for c in CANNOT.finditer(ahead):
-            gap = ahead[c.end():]  # «Не смогу сегодня вечером», «Не смогу приехать завтра», «Не смогу маму забрать завтра»
-            if not (CLAUSE.search(gap) or APART.search(gap) or any(p.search(gap) for p in verbs)
-                    or any(not INFINITIVE.search(gap[v.end():]) for v in PROMISED.finditer(gap))):
-                return True
     no = CANNOT.search(rest)
     if no is None:
         return False

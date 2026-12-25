@@ -3054,7 +3054,7 @@ CLAUSE = re.compile(r'[,;—–]|\b(?:а|но|but)\b', re.IGNORECASE)
 # «…, но остаться», «…, но я» right before «не смогу»: whether another matter is what cannot be done
 BUT = re.compile(r'\b(?:а|но)\s+(?:я\s+)?(?P<matter>\w+(?:ть|ти|чь)(?:ся|сь)?\b[^,;—–]*)?$', re.IGNORECASE)
 INFINITIVE = re.compile(r'\s*\b\w+(?:ть|ти|чь)(?:ся|сь)?\b', re.IGNORECASE)
-WISH = re.compile(r'\b(?:хочу|хотим|планиру\w+|собира\w+|постараюсь|могу|смогу)\b', re.IGNORECASE)
+WISH = re.compile(r'\b(?:хочу|хотим|хотел[аи]?|хотелось|планировал[аи]?|мог(?:ла|ли)?|планиру\w+|собира\w+|постараюсь|могу|смогу)\b', re.IGNORECASE)
 WILL = re.compile(r"\b(?:i'll|will)\b", re.IGNORECASE)
 
 

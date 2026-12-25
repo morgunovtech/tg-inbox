@@ -3051,7 +3051,10 @@ PROMISED = re.compile(r"(?<!\bв )(?<!\bна )(?<!\bк )(?<!\bпо )(?<!\bза )
                       r"\w+(?:у|ю|[её]м|им)(?:сь|ся)?\b|\b(?:i'll|will|i can)\b", re.IGNORECASE)
 
 CLAUSE = re.compile(r'[,;—–]|\b(?:а|но|but)\b', re.IGNORECASE)
-BUT = re.compile(r'\b(?:а|но|but)\b', re.IGNORECASE)
+# «…, но остаться», «…, но я» right before «не смогу»: whether another matter is what cannot be done
+BUT = re.compile(r'\b(?:а|но)\s+(?:я\s+)?(?P<matter>\w+(?:ть|ти|чь)(?:ся|сь)?\b[^,;—–]*)?$', re.IGNORECASE)
+INFINITIVE = re.compile(r'\s*\b\w+(?:ть|ти|чь)(?:ся|сь)?\b', re.IGNORECASE)
+WISH = re.compile(r'(?:хочу|хотим|планиру\w+|собира\w+|постараюсь|могу|смогу)$', re.IGNORECASE)
 WILL = re.compile(r"\b(?:i'll|will)\b", re.IGNORECASE)
 
 
@@ -3076,9 +3079,12 @@ def _refused(ahead: str, word: str, rest: str) -> bool:
     if any(v.start() >= part or all(any(min(at, v.start()) <= r < max(at, v.start()) for r in refusals) for at in times)
            for p in (*PROMISE_VERBS, WILL) for v in p.finditer(said) if not NOT_AHEAD.search(said[:v.start()])):
         return False
-    # Any other verb right before the time: «…, а оригинал привезу завтра, но остаться не смогу». A noun looks the
-    # same («Маму завтра забрать не смогу»), so only when «но» parts the refusal from it.
-    if BUT.search(before) and any(not NOT_AHEAD.search(ahead[:v.start()]) for v in PROMISED.finditer(ahead, part)):
+    # Any other verb right before the time: «…, а оригинал привезу завтра, но остаться не смогу». Only when «но»
+    # names another matter, and nothing after the time says that the time is for something to be done, not promised:
+    # «Хочу завтра зайти, но не смогу», «Маму завтра надо забрать, но я не смогу».
+    but = BUT.search(before)
+    if (but and (but['matter'] or INFINITIVE.match(rest[no.end():])) and not INFINITIVE.search(before[:but.start()])
+            and any(not NOT_AHEAD.search(ahead[:v.start()]) and not WISH.match(v.group(0)) for v in PROMISED.finditer(ahead, part))):
         return False
     another_day = any(re.search(r'[,;—–-]\s*(?:а\s+|но\s+)?$', before[:t.start()]) for p, _due, _day in PROMISE_TIMES
                       for t in p.finditer(before))

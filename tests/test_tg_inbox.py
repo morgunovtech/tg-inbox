@@ -5168,7 +5168,8 @@ class Smaller(Flow):
     """Findings of the review for 1.19.0."""
 
     def test_a_long_text_of_repeats_does_not_hold_the_server(self):
-        for words in ('спасибо ', 'завтра ', 'спасибо завтра ', 'спасибо, а, ', 'пришлю завтра не смогу ', 'спасибо за пришлю '):
+        for words in ('спасибо ', 'завтра ', 'спасибо завтра ', 'спасибо, а, ', 'пришлю завтра не смогу ', 'спасибо за пришлю ',
+                      'пришлю, завтра, не смогу, ', 'завтра не смогу, но привезу, ', 'завтра, пришлю '):
             text = (words * 4096)[:4080] + ' завтра не смогу'
             start = time.process_time()
             inbox.promise_in(text)
@@ -5188,6 +5189,17 @@ class Smaller(Flow):
                            ('Пришлю сегодня или завтра, но созвониться не смогу', 'завтра'),
                            ("I'll send it today, but tomorrow I can't call", 'today')):
             self.assertEqual(inbox.promise_in(said)[0], word, said)
+
+    def test_the_time_belongs_to_what_is_promised_not_to_what_is_refused(self):
+        for said, word in (('Сегодня не смогу, но пришлю договор, как и обещал, завтра, а созвониться не смогу', 'завтра'),
+                           ('Сегодня не смогу, но пришлю договор, завтра, а созвониться не смогу', 'завтра'),
+                           ('Не смогу сегодня, но пришлю договор, завтра, а созвониться не смогу', 'завтра'),
+                           ('Пришлю договор сегодня, а оригинал привезу завтра, но остаться не смогу', 'завтра'),
+                           ('Пришлю договор сегодня, а оригинал не привезу завтра, но остаться не смогу', 'сегодня'),
+                           ('Пришлю договор сегодня, а маму завтра забрать не смогу', 'сегодня')):
+            self.assertEqual(inbox.promise_in(said)[0], word, said)
+        for said in ('Маму завтра забрать не смогу', 'Маму завтра, к сожалению, забрать не смогу'):
+            self.assertIsNone(inbox.promise_in(said), said)
 
     def test_a_folder_named_in_digits(self):
         p = self.payload('edit_folder', folder='2026', create=True, add=[11])

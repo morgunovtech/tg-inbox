@@ -140,7 +140,7 @@ import zoneinfo
 from pathlib import Path
 from typing import NamedTuple
 
-VERSION = '1.19.0'
+VERSION = '1.19.1'
 PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 
 DIALOG_SCAN = 500      # dialogs looked through per list
@@ -3051,11 +3051,12 @@ PROMISED = re.compile(r"(?<!\bв )(?<!\bна )(?<!\bк )(?<!\bпо )(?<!\bза )
                       r"\w+(?:у|ю|[её]м|им)(?:сь|ся)?\b|\b(?:i'll|will|i can)\b", re.IGNORECASE)
 
 CLAUSE = re.compile(r'[,;—–]|\b(?:а|но|but)\b', re.IGNORECASE)
+BUT = re.compile(r'\b(?:а|но|but)\b', re.IGNORECASE)
 WILL = re.compile(r"\b(?:i'll|will)\b", re.IGNORECASE)
 
 
-def _refused(said: str, rest: str) -> bool:
-    """Whether what follows a time or a verb in its sentence takes it back; `said` is the sentence up to it."""
+def _refused(ahead: str, word: str, rest: str) -> bool:
+    """Whether what follows a time or a verb, `word`, in its sentence takes it back; `ahead` is the sentence up to it."""
     no = CANNOT.search(rest)
     if no is None:
         return False
@@ -3065,9 +3066,19 @@ def _refused(said: str, rest: str) -> bool:
         return True  # «завтра утром не смогу»: this very time
     # «Пришлю договор завтра, но созвониться не смогу»: another matter is refused. The verb stands in the same part
     # of the sentence, or in an earlier one that names no time: «Пришлю сегодня, а завтра созвониться не смогу»
-    part = max((c.end() for c in CLAUSE.finditer(said)), default=0)
-    if any(v.start() >= part or not any(p.search(said[:part]) for p, _due, _day in PROMISE_TIMES)
+    said = ahead + word
+    parts = [0, *(c.end() for c in CLAUSE.finditer(said))]
+    part = parts[-1]
+    # …and not one that is refused itself: «Сегодня не смогу, но пришлю договор, завтра, а созвониться не смогу»
+    refusals = [c.start() for c in CANNOT.finditer(said)]
+    times = [found.start() for p, _due, _day in PROMISE_TIMES for found in p.finditer(said[:part])
+             if not any(max(s for s in parts if s <= found.start()) <= r < found.start() for r in refusals)]
+    if any(v.start() >= part or all(any(min(at, v.start()) <= r < max(at, v.start()) for r in refusals) for at in times)
            for p in (*PROMISE_VERBS, WILL) for v in p.finditer(said) if not NOT_AHEAD.search(said[:v.start()])):
+        return False
+    # Any other verb right before the time: «…, а оригинал привезу завтра, но остаться не смогу». A noun looks the
+    # same («Маму завтра забрать не смогу»), so only when «но» parts the refusal from it.
+    if BUT.search(before) and any(not NOT_AHEAD.search(ahead[:v.start()]) for v in PROMISED.finditer(ahead, part)):
         return False
     another_day = any(re.search(r'[,;—–-]\s*(?:а\s+|но\s+)?$', before[:t.start()]) for p, _due, _day in PROMISE_TIMES
                       for t in p.finditer(before))
@@ -3084,7 +3095,7 @@ def _said(pattern: re.Pattern, text: str) -> list[re.Match]:
             continue
         said = re.split(r'[.!?…\n]', text[max(0, found.start() - PROMISE_WINDOW):found.start()])[-1]
         rest = text[found.end():][:end.start() if end else None][:PROMISE_WINDOW]
-        if not NOT_AHEAD.search(said) and not _refused(said + found.group(0), rest):
+        if not NOT_AHEAD.search(said) and not _refused(said, found.group(0), rest):
             out.append(found)
     return out
 

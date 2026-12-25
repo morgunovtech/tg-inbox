@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.19.1 — 2026-12-25
+
+- A promise with two times and a refusal in one sentence gets the right day: «Сегодня не смогу, но пришлю договор завтра, а созвониться не смогу» and «Пришлю договор сегодня, а оригинал привезу завтра, но остаться не смогу» are both due tomorrow, not today.
+
 ## 1.19.0 — 2026-12-24
 
 What was scheduled can be changed, and a reply can wait in the chat's input field for you to finish. On update: add `mcp__tg-inbox__save_drafts` to `permissions.ask` (`tg-inbox doctor` names it while it is missing), and copy `agents/tg-triage.md` again if you use it.

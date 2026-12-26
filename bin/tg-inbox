@@ -3051,15 +3051,19 @@ PROMISED = re.compile(r"(?<!\bв )(?<!\bна )(?<!\bк )(?<!\bпо )(?<!\bза )
                       r"\w+(?:у|ю|[её]м|им)(?:сь|ся)?\b|\b(?:i'll|will|i can)\b", re.IGNORECASE)
 
 CLAUSE = re.compile(r'[,;—–]|\b(?:а|но|but)\b', re.IGNORECASE)
-# «…, но остаться», «…, но я» right before «не смогу»: whether another matter is what cannot be done
-BUT = re.compile(r'\b(?:а|но)\s+(?:я\s+)?(?P<matter>\w+(?:ть|ти|чь)(?:ся|сь)?\b[^,;—–]*)?$', re.IGNORECASE)
+# «…, но остаться», «…, но на обед остаться», «…, но я» right before «не смогу»: whether another matter is what cannot be done
+BUT = re.compile(r'\b(?:а|но)\s+(?:(?:[^\W\d_]+\s+){0,3}(?P<matter>\w+(?:ть|ти|чь)(?:ся|сь)?\b[^,;—–]*)|(?:я\s+)?)$', re.IGNORECASE)
+# Words between commas that part nothing: «а завтра, к сожалению, не смогу»
+ASIDE = re.compile(r',\s*(?:к\s+сожалению|увы|боюсь|наверное|видимо|похоже|кажется|скорее\s+всего|unfortunately)\s*,', re.IGNORECASE)
 INFINITIVE = re.compile(r'\s*\b\w+(?:ть|ти|чь)(?:ся|сь)?\b', re.IGNORECASE)
-WISH = re.compile(r'\b(?:хочу|хотим|хотел[аи]?|хотелось|планировал[аи]?|мог(?:ла|ли)?|планиру\w+|собира\w+|постараюсь|могу|смогу)\b', re.IGNORECASE)
+WISH = re.compile(r'\b(?:хочу|хотим|хотел[аи]?|хотелось|планировал[аи]?|мог(?:ла|ли)?|думал[аи]?|мечтал[аи]?|надеял\w+|надо|нужн[аоы]|нужен'
+                  r'|долж(?:ен|на|ны)|планиру\w+|собира\w+|постараюсь|могу|смогу)\b', re.IGNORECASE)
 WILL = re.compile(r"\b(?:i'll|will)\b", re.IGNORECASE)
 
 
 def _refused(ahead: str, word: str, rest: str) -> bool:
     """Whether what follows a time or a verb, `word`, in its sentence takes it back; `ahead` is the sentence up to it."""
+    rest = ASIDE.sub(' ', rest)
     no = CANNOT.search(rest)
     if no is None:
         return False
@@ -3086,7 +3090,8 @@ def _refused(ahead: str, word: str, rest: str) -> bool:
     # «Хочу завтра зайти, но не смогу», «Маму завтра надо забрать, но я не смогу».
     but = BUT.search(before)
     if (but and (but['matter'] or INFINITIVE.match(rest[no.end():])) and not INFINITIVE.search(before[:but.start()])
-            and not WISH.search(ahead, part)  # «Маму хочу завтра, но не смогу забрать»: «маму» only looks like a verb
+            # «Маму хочу завтра, но не смогу забрать», «Думал забрать маму завтра, но…»: «маму» only looks like a verb
+            and not WISH.search(ahead, part) and not INFINITIVE.search(ahead, part)
             and any(not NOT_AHEAD.search(ahead[:v.start()]) for v in PROMISED.finditer(ahead, part))):
         return False
     another_day = any(re.search(r'[,;—–-]\s*(?:а\s+|но\s+)?$', before[:t.start()]) for p, _due, _day in PROMISE_TIMES

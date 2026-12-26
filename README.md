@@ -1,6 +1,6 @@
 # tg-inbox
 
-**Zero Inbox in Telegram without losing anything important: Claude goes through your chats, shows who is waiting for your answer and which promises are overdue, drafts the replies and suggests what to archive, mute or leave.** It runs on your computer with [Claude Code](https://claude.com/claude-code), and nothing is sent or changed until you approve it.
+**Zero Inbox in Telegram: Claude goes through your chats, shows who is waiting for your answer and which promises look overdue, drafts the replies and suggests what to archive, mute or leave.** It runs on your computer with [Claude Code](https://claude.com/claude-code), and every message and change waits for your approval; the one exception, off by default, hides new stories on a schedule.
 
 [![CI](https://github.com/morgunovtech/tg-inbox/actions/workflows/ci.yml/badge.svg)](https://github.com/morgunovtech/tg-inbox/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)

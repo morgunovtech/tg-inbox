@@ -3055,8 +3055,9 @@ CLAUSE = re.compile(r'[,;—–]|\b(?:а|но|but)\b', re.IGNORECASE)
 BUT = re.compile(r'\b(?:а|но)\s+[^,;—–]*$', re.IGNORECASE)
 # Words between commas that part nothing: «а завтра, к сожалению, не смогу»
 ASIDE = re.compile(r',\s*(?:к\s+сожалению|увы|боюсь|наверное|видимо|похоже|кажется|скорее\s+всего|unfortunately)\s*,', re.IGNORECASE)
-INFINITIVE = re.compile(r'\s*\b(?!(?:(?:зап)?част[ьи]|\w+ост[ьи]|област[ьи]|пять|шесть|девять|десять|\w+дцать|опять|почти|чуть|хоть|есть|мать|дети'
-                        r'|\w*ночь|дочь|речь|сет[ьи]|пут[ьи]|печать|кровать|память|треть|четверть)\b)\w+(?:ть|ти|чь)(?:ся|сь)?\b', re.IGNORECASE)
+# An infinitive by its ending («забрать», «везти», «прийти», «помочь»), less the everyday words that end the same way
+INFINITIVE = re.compile(r'\b(?!(?:\w*част[ьи]|\w+ост[ьи]|(?:обл|вл)аст[ьи]|шест[ьи]|(?:дев|дес|п|оп)ять|\w+дцать|память|хоть|пусть|чуть|путь|сеть|есть'
+                        r'|честь|треть|мать|печать|кровать|\w*ночь|дочь|речь|прочь)\b)\w*(?:[аеиоуыя]ть|[сз]т[ьи]|[йд]ти|чь)(?:ся|сь)?\b', re.IGNORECASE)
 WISH = re.compile(r'\b(?:хочу|хотим|хотел[аи]?|хотелось|планировал[аи]?|мог(?:ла|ли)?|думал[аи]?|мечтал[аи]?|надеял\w+|надо|нужн[аоы]|нужен'
                   r'|долж(?:ен|на|ны)|планиру\w+|собира\w+|постараюсь|могу|смогу)\b', re.IGNORECASE)
 WILL = re.compile(r"\b(?:i'll|will)\b", re.IGNORECASE)
@@ -3090,7 +3091,8 @@ def _refused(ahead: str, word: str, rest: str) -> bool:
     # names another matter, and nothing after the time says that the time is for something to be done, not promised:
     # «Хочу завтра зайти, но не смогу», «Маму завтра надо забрать, но я не смогу».
     but = BUT.search(plain)
-    if (but and (INFINITIVE.search(but[0]) or INFINITIVE.match(rest[no.end():])) and not INFINITIVE.search(plain[:but.start()])
+    matter = but and but[0] + ' ' + re.split('[,;—–]', rest[no.end():], maxsplit=1)[0]  # «остаться», «надолго остаться», «есть»
+    if (matter and (INFINITIVE.search(matter) or re.search(r'\bесть\b', matter, re.IGNORECASE)) and not INFINITIVE.search(plain[:but.start()])
             # «Маму хочу завтра, но не смогу забрать», «Думал забрать маму завтра, но…»: «маму» only looks like a verb
             and not WISH.search(ahead, part) and not INFINITIVE.search(ahead, part)
             and any(not NOT_AHEAD.search(ahead[:v.start()]) for v in PROMISED.finditer(ahead, part))):

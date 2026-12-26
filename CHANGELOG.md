@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.19.1 — 2026-12-25
+## 1.19.1 — 2026-12-26
 
 - Two kinds of sentences with a promise, two times and a refusal get the right day. A time refused right after it is not the time of the promise: «Сегодня не смогу, но пришлю договор, завтра, а созвониться не смогу» is due tomorrow. And a promise that ends in «но» or «а» and another matter keeps its time: «Пришлю договор сегодня, а оригинал привезу завтра, но остаться не смогу» is due tomorrow, not today.
 

@@ -3054,7 +3054,7 @@ CLAUSE = re.compile(r'[,;—–]|\b(?:а|но|but)\b', re.IGNORECASE)
 # «…, но на обед» right before «остаться не смогу» or «не смогу остаться»: another matter is what cannot be done
 BUT = re.compile(r'\b(?:а|но)\s+[^,;—–]*$', re.IGNORECASE)
 # Words between commas that part nothing: «а завтра, к сожалению, не смогу»
-ASIDE = re.compile(r',\s*(?:к\s+сожалению|увы|боюсь|наверное|видимо|похоже|кажется|скорее\s+всего|unfortunately)\s*,', re.IGNORECASE)
+ASIDE = re.compile(r',\s*(?:к\s+сожалению|увы|боюсь|наверное|видимо|похоже|кажется|скорее\s+всего|как\s+(?:я\s+)?(?:и\s+)?(?:обеща|говори|договори|договарива)\w+|unfortunately)\s*,', re.IGNORECASE)
 # An infinitive by its ending («забрать», «везти», «прийти», «помочь»), less the everyday words that end the same way
 INFINITIVE = re.compile(r'\b(?!(?:\w*част[ьи]|\w+ост[ьи]|(?:обл|вл)аст[ьи]|шест[ьи]|(?:дев|дес|п|оп)ять|\w+дцать|память|хоть|пусть|чуть|путь|сеть|есть'
                         r'|честь|треть|мать|печать|кровать|\w*ночь|дочь|речь|прочь|двести)\b)\w*(?:[аеиоуыя]ть|[сз]т[ьи]|[йд]ти|чь)(?:ся|сь)?\b', re.IGNORECASE)
@@ -3068,8 +3068,9 @@ WILL_DO = re.compile(
     r'|достан(?:у|ем)|(?:за|от)кро(?:ю|ем)|объясн(?:ю|им)|забронирую)(?:сь|ся)?\b', re.IGNORECASE)
 WISH = re.compile(r'\b(?:хочу|хотим|хотел[аи]?|хотелось|планировал[аи]?|мог(?:ла|ли)?|думал[аи]?|мечтал[аи]?|надеял\w+|надо|нужн[аоы]|нужен'
                   r'|долж(?:ен|на|ны)|планиру\w+|собира\w+|постараюсь|могу|смогу)\b', re.IGNORECASE)
-# …and what was meant or promised before, said ahead of it: «Думал, что приеду завтра, но выбраться не смогу»
-MEANT = re.compile(r'\b(?:хотел[аи]?|хотелось|планировал[аи]?|думал[аи]?|мечтал[аи]?|надеял\w+|обещал[аи]?|собирал\w+|рассчитывал[аи]?|говорил[аи]?|сказал[аи]?)\b',
+# …and what the time was only meant or promised for: «Думал, что приеду завтра, но выбраться не смогу»; not «Как и обещал, приеду завтра»
+MEANT = re.compile(r'\b(?:хотел[аи]?|хотелось|планировал[аи]?|думал[аи]?|мечтал[аи]?|надеял\w+|обещал[аи]?|собирал\w+|рассчитывал[аи]?|говорил[аи]?|сказал[аи]?)\b'
+                   r'(?:[^,;—–]*,?\s*\bчто\b|\s*,\s*)',
                    re.IGNORECASE)
 WILL = re.compile(r"\b(?:i'll|will)\b", re.IGNORECASE)
 
@@ -3122,7 +3123,8 @@ def _refused(ahead: str, word: str, rest: str) -> bool:
     # Any other verb right before the time: «…, а оригинал привезу завтра, но остаться не смогу». Only when «но»
     # names another matter, not the same one: «Заберу маму завтра, но всё-таки забрать её не смогу» is taken back.
     but = BUT.search(plain)
-    if but and not INFINITIVE.search(plain[:but.start()]) and not WISH.search(said, part) and not MEANT.search(re.split(r'\b(?:а|но)\b', said, flags=re.IGNORECASE)[-1]):
+    if but and not INFINITIVE.search(plain[:but.start()]) and not WISH.search(said, part) and not any(
+            m.end() >= part and not re.search(r'\bкак\b[^,;—–]*$', said[:m.start()], re.IGNORECASE) for m in MEANT.finditer(said)):
         after = re.split(r'[,;—–()]|\s-\s|\b(?:потому|так\s+как|ведь|надо|нужно)\b', rest[no.end():], maxsplit=1, flags=re.IGNORECASE)[0]
         matters = [m[0] for half in (but[0], after) for m in INFINITIVE.finditer(half)]
         matters += re.findall(r'\bесть\s*$', but[0], re.IGNORECASE) + re.findall(r'^\s*есть\b', after, re.IGNORECASE)  # «но есть не буду»

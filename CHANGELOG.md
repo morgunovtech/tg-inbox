@@ -2,7 +2,7 @@
 
 ## 1.19.1 — 2026-12-26
 
-- Two kinds of sentences with a promise, two times and a refusal get the right day. A time refused right after it is not the time of the promise: «Сегодня не смогу, но пришлю договор, завтра, а созвониться не смогу» is due tomorrow. And a promise made with a common verb («привезу», «заеду», «заберу») that ends in «но» or «а» and another matter keeps its time: «Пришлю договор сегодня, а оригинал привезу завтра, но остаться не смогу» is due tomorrow, not today. When the same thing is refused, it is taken back: «Заберу маму завтра, но забрать её не смогу» is no promise.
+- Two kinds of sentences with a promise, two times and a refusal get the right day. A time refused right after it is not the time of the promise: «Сегодня не смогу, но пришлю договор, завтра, а созвониться не смогу» is due tomorrow. And a promise made with a common verb («привезу», «заеду», «заберу») that ends in «но» or «а» and another matter keeps its time: «Пришлю договор сегодня, а оригинал привезу завтра, но остаться не смогу» is due tomorrow, not today. «Заберу маму завтра, но забрать её не смогу» stays no promise: the same thing is refused.
 
 ## 1.19.0 — 2026-12-24
 

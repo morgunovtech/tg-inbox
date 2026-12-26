@@ -140,7 +140,7 @@ import zoneinfo
 from pathlib import Path
 from typing import NamedTuple
 
-VERSION = '1.19.0'
+VERSION = '1.19.1'
 PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 
 DIALOG_SCAN = 500      # dialogs looked through per list
@@ -3051,11 +3051,51 @@ PROMISED = re.compile(r"(?<!\bв )(?<!\bна )(?<!\bк )(?<!\bпо )(?<!\bза )
                       r"\w+(?:у|ю|[её]м|им)(?:сь|ся)?\b|\b(?:i'll|will|i can)\b", re.IGNORECASE)
 
 CLAUSE = re.compile(r'[,;—–]|\b(?:а|но|but)\b', re.IGNORECASE)
+# «…, но на обед» right before «остаться не смогу» or «не смогу остаться»: another matter is what cannot be done
+BUT = re.compile(r'\b(?:а|но)\s+[^,;—–]*$', re.IGNORECASE)
+# Words between commas that part nothing: «а завтра, к сожалению, не смогу»
+ASIDE = re.compile(r',\s*(?:к\s+сожалению|увы|боюсь|наверное|видимо|похоже|кажется|скорее\s+всего|как\s+(?:я\s+)?(?:и\s+)?(?:обеща|говори|договори|договарива)\w+|unfortunately)\s*,', re.IGNORECASE)
+# An infinitive by its ending («забрать», «везти», «прийти», «помочь»), less the everyday words that end the same way
+INFINITIVE = re.compile(r'\b(?!(?:\w*част[ьи]|\w+ост[ьи]|(?:обл|вл)аст[ьи]|шест[ьи]|(?:дев|дес|п|оп)ять|\w+дцать|память|хоть|пусть|чуть|путь|сеть|есть'
+                        r'|честь|треть|мать|печать|кровать|\w*ночь|дочь|речь|прочь|двести)\b)\w*(?:[аеиоуыя]ть|[сз]т[ьи]|[йд]ти|чь)(?:ся|сь)?\b', re.IGNORECASE)
+# What somebody says they will do, a closed list: «маму», «машину» and «встречу» end like a verb too
+WILL_DO = re.compile(
+    r'\b(?!обеду\b)(?:(?:при|пред|ис|за|под[ъо]?|от[ъо]?|до|пере|вы|с[ъо]?|раз|рас|у|по|на|о|об[ъо]?|про|во?)?(?:вез(?:у|[её]м)|нес(?:у|[её]м)|вед(?:у|[её]м)|ед(?:у|ем)|йд(?:у|[её]м)'
+    r'|шл(?:ю|[её]м)|бер(?:у|[её]м)|бегу|бежим|звон(?:ю|им)|пиш(?:у|ем)|дела(?:ю|ем)|дам|дадим|смотр(?:ю|им)|говор(?:ю|им)|чита(?:ю|ем)|прав(?:лю|им)'
+    r'|готов(?:лю|им)|став(?:лю|им)|кин(?:у|ем)|леч(?:у|им)|летим|плач(?:у|им)|платим|лож(?:у|им)|каж(?:у|ем)|скаж(?:у|ем))|прид(?:у|[её]м)|куп(?:лю|им)'
+    r'|узна(?:ю|ем)|провер(?:ю|им)|реш(?:у|им)|помо(?:гу|жем)|возьм(?:у|[её]м)|оформ(?:лю|им)|законч(?:у|им)|верн(?:у|[её]м)|займ(?:у|[её]м)|встретим'
+    r'|встречусь|останусь|останемся|буду|будем|загляну|заглянем|(?:за|под)скоч(?:у|им)|съез(?:жу|дим)|схо(?:жу|дим)|захва(?:чу|тим)'
+    r'|достан(?:у|ем)|(?:за|от)кро(?:ю|ем)|объясн(?:ю|им)|забронирую)(?:сь|ся)?\b', re.IGNORECASE)
+WISH = re.compile(r'\b(?:хочу|хотим|хотел[аи]?|хотелось|планировал[аи]?|мог(?:ла|ли)?|думал[аи]?|мечтал[аи]?|надеял\w+|надо|нужн[аоы]|нужен'
+                  r'|долж(?:ен|на|ны)|планиру\w+|собира\w+|постараюсь|могу|смогу)\b', re.IGNORECASE)
+# …and what the time was only meant for: «Думал, что приеду завтра, но выбраться не смогу», «Думал, приеду завтра». The word
+# rules the part with the time: not «Документы, которые обещал, привезу завтра», not «Хотел сказать, что приеду завтра»
+_MEANT = r'(?:хотел[аи]?|хотелось|планировал[аи]?|думал[аи]?|мечтал[аи]?|надеял\w+|обещал[аи]?|собирал\w+|рассчитывал[аи]?)'
+MEANT = re.compile(rf'(?:^|[,;—–]|\s-\s|\b(?:а|но)\b)(?P<lead>[^,;—–]*?)\b{_MEANT}\b(?:(?P<told>[^,;—–]*?),?\s*\bчто\b(?!-)|\s*,\s*)', re.IGNORECASE)
+SUBORDINATE = re.compile(r'\b(?:как|котор\w+|что|ч[её]м|кто|раз|если|ты|вы)\b', re.IGNORECASE)
 WILL = re.compile(r"\b(?:i'll|will)\b", re.IGNORECASE)
 
 
-def _refused(said: str, rest: str) -> bool:
-    """Whether what follows a time or a verb in its sentence takes it back; `said` is the sentence up to it."""
+# The same action where the root changes: a promise and its infinitive, whatever the prefix. Coming is one action
+SAME_ROOT = tuple((re.compile(does), re.compile(do)) for does, do in (
+    (r'(?<!в)ед(?:у|ем)$|(?<!на)[йи]д(?:у|ем)$|^(?:загля|заско|подско|съез|схо|буд)', r'(?:ехать|(?<!на)йти|идти|быть|(?:вы|до)браться|вырваться|появиться|заглянуть|скочить|ездить|ходить)$'),
+    (r'шл(?:ю|ем)$', r'слать$'), (r'бер(?:у|ем)$', r'брать$'), (r'возьм', r'взять$'), (r'займ', r'занять'), (r'(?:дам|дадим)$', r'да(?:ва)?ть$'),
+    (r'бе(?:гу|жим)$', r'бежать$')))
+PREFIX = re.compile(r'^(?:пере|при|пред|ис|про|под[ъо]?|раз|рас|от[ъо]?|об[ъо]?|вы|за|до|по|на|с[ъо]?|у)')
+
+
+def _same_action(verb: str, infinitive: str) -> bool:
+    """«Заберу» and «забрать», «приеду» and «выбраться». When in doubt it is the same."""
+    verb, infinitive = verb.lower().replace('ё', 'е'), infinitive.strip().lower().replace('ё', 'е')
+    if any(does.search(verb) and do.search(infinitive) for does, do in SAME_ROOT):
+        return True
+    prefix = PREFIX.match(verb)
+    return (len(os.path.commonprefix([verb, infinitive])) >= max(3, 1 + len(prefix[0] if prefix else ''))
+            or len(os.path.commonprefix([PREFIX.sub('', verb), PREFIX.sub('', infinitive)])) >= 3)
+
+
+def _refused(ahead: str, word: str, rest: str) -> bool:
+    """Whether what follows a time or a verb, `word`, in its sentence takes it back; `ahead` is the sentence up to it."""
     no = CANNOT.search(rest)
     if no is None:
         return False
@@ -3065,10 +3105,34 @@ def _refused(said: str, rest: str) -> bool:
         return True  # «завтра утром не смогу»: this very time
     # «Пришлю договор завтра, но созвониться не смогу»: another matter is refused. The verb stands in the same part
     # of the sentence, or in an earlier one that names no time: «Пришлю сегодня, а завтра созвониться не смогу»
-    part = max((c.end() for c in CLAUSE.finditer(said)), default=0)
-    if any(v.start() >= part or not any(p.search(said[:part]) for p, _due, _day in PROMISE_TIMES)
+    plain = ASIDE.sub(' ', before)
+    apart = CLAUSE.search(plain) is not None
+    said = ahead + word
+    if apart:  # «Привезу, к сожалению, завтра, но…» is one part; after a time an aside may begin another
+        said = ASIDE.sub(lambda aside: aside[0] if any(p.search(said, 0, aside.start()) for p, _due, _day in PROMISE_TIMES)
+                         else ' ' * len(aside[0]), said)
+    parts = [0, *(c.end() for c in CLAUSE.finditer(said))]
+    part = parts[-1]
+    # …and not one that is refused itself: «Сегодня не смогу, но пришлю договор, завтра, а созвониться не смогу»
+    refusals = [c.start() for c in CANNOT.finditer(said)]
+    times = [found.start() for p, _due, _day in PROMISE_TIMES for found in p.finditer(said[:part])
+             if not any(max(s for s in parts if s <= found.start()) <= r < found.start() for r in refusals)]
+    # …and only when the refusal has a part of its own: in «…, а завтра созвониться не смогу» the time is the refused one
+    if any(v.start() >= part or apart and all(any(min(at, v.start()) <= r < max(at, v.start()) for r in refusals) for at in times)
            for p in (*PROMISE_VERBS, WILL) for v in p.finditer(said) if not NOT_AHEAD.search(said[:v.start()])):
         return False
+    # Any other verb right before the time: «…, а оригинал привезу завтра, но остаться не смогу». Only when «но»
+    # names another matter, not the same one: «Заберу маму завтра, но всё-таки забрать её не смогу» is taken back.
+    but = BUT.search(plain)
+    told = [m.end() for m in MEANT.finditer(said) if INFINITIVE.search(m['told'] or '')]  # «Хотел сказать что приеду завтра»
+    if but and not INFINITIVE.search(plain[:but.start()]) and not WISH.search(said, max([part, *told])) and not any(
+            m.end() >= part and not INFINITIVE.search(m['told'] or '') and not SUBORDINATE.search(m['lead']) for m in MEANT.finditer(said)):
+        after = re.split(r'[,;—–()]|\s-\s|\b(?:потому|так\s+как|ведь|надо|нужно)\b', rest[no.end():], maxsplit=1, flags=re.IGNORECASE)[0]
+        matters = [m[0] for half in (but[0], after) for m in INFINITIVE.finditer(half)]
+        matters += re.findall(r'\bесть\s*$', but[0], re.IGNORECASE) + re.findall(r'^\s*есть\b', after, re.IGNORECASE)  # «но есть не буду»
+        verbs = [v[0] for v in WILL_DO.finditer(said, part) if not NOT_AHEAD.search(said[:v.start()])]
+        if matters and verbs and not any(_same_action(v, m) for v in verbs for m in matters):
+            return False
     another_day = any(re.search(r'[,;—–-]\s*(?:а\s+|но\s+)?$', before[:t.start()]) for p, _due, _day in PROMISE_TIMES
                       for t in p.finditer(before))
     return not another_day and not PROMISED.search(before)
@@ -3084,7 +3148,7 @@ def _said(pattern: re.Pattern, text: str) -> list[re.Match]:
             continue
         said = re.split(r'[.!?…\n]', text[max(0, found.start() - PROMISE_WINDOW):found.start()])[-1]
         rest = text[found.end():][:end.start() if end else None][:PROMISE_WINDOW]
-        if not NOT_AHEAD.search(said) and not _refused(said + found.group(0), rest):
+        if not NOT_AHEAD.search(said) and not _refused(said, found.group(0), rest):
             out.append(found)
     return out
 

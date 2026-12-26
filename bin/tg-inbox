@@ -3071,7 +3071,8 @@ WISH = re.compile(r'\b(?:хочу|хотим|хотел[аи]?|хотелось|
 # …and what the time was only meant for: «Думал, что приеду завтра, но выбраться не смогу», «Думал, приеду завтра». The word
 # rules the part with the time: not «Документы, которые обещал, привезу завтра», not «Хотел сказать, что приеду завтра»
 _MEANT = r'(?:хотел[аи]?|хотелось|планировал[аи]?|думал[аи]?|мечтал[аи]?|надеял\w+|обещал[аи]?|собирал\w+|рассчитывал[аи]?)'
-MEANT = re.compile(rf'(?:^|[,;—–]|\b(?:а|но)\b)\s*(?:(?:я|мы|вчера|сначала|раньше)\s+)*{_MEANT}(?:(?P<told>[^,;—–]*),?\s*\bчто\b|\s*,\s*)', re.IGNORECASE)
+MEANT = re.compile(rf'(?:^|[,;—–]|\s-\s|\b(?:а|но)\b)(?P<lead>[^,;—–]*?)\b{_MEANT}\b(?:(?P<told>[^,;—–]*?),?\s*\bчто\b(?!-)|\s*,\s*)', re.IGNORECASE)
+SUBORDINATE = re.compile(r'\b(?:как|котор\w+|что|ч[её]м|кто|раз|если|ты|вы)\b', re.IGNORECASE)
 WILL = re.compile(r"\b(?:i'll|will)\b", re.IGNORECASE)
 
 
@@ -3123,8 +3124,9 @@ def _refused(ahead: str, word: str, rest: str) -> bool:
     # Any other verb right before the time: «…, а оригинал привезу завтра, но остаться не смогу». Only when «но»
     # names another matter, not the same one: «Заберу маму завтра, но всё-таки забрать её не смогу» is taken back.
     but = BUT.search(plain)
-    if but and not INFINITIVE.search(plain[:but.start()]) and not WISH.search(said, part) and not any(
-            m.end() >= part and not INFINITIVE.search(m['told'] or '') for m in MEANT.finditer(said)):
+    told = [m.end() for m in MEANT.finditer(said) if INFINITIVE.search(m['told'] or '')]  # «Хотел сказать что приеду завтра»
+    if but and not INFINITIVE.search(plain[:but.start()]) and not WISH.search(said, max([part, *told])) and not any(
+            m.end() >= part and not INFINITIVE.search(m['told'] or '') and not SUBORDINATE.search(m['lead']) for m in MEANT.finditer(said)):
         after = re.split(r'[,;—–()]|\s-\s|\b(?:потому|так\s+как|ведь|надо|нужно)\b', rest[no.end():], maxsplit=1, flags=re.IGNORECASE)[0]
         matters = [m[0] for half in (but[0], after) for m in INFINITIVE.finditer(half)]
         matters += re.findall(r'\bесть\s*$', but[0], re.IGNORECASE) + re.findall(r'^\s*есть\b', after, re.IGNORECASE)  # «но есть не буду»

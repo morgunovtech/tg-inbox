@@ -3057,10 +3057,27 @@ BUT = re.compile(r'\b(?:а|но)\s+[^,;—–]*$', re.IGNORECASE)
 ASIDE = re.compile(r',\s*(?:к\s+сожалению|увы|боюсь|наверное|видимо|похоже|кажется|скорее\s+всего|unfortunately)\s*,', re.IGNORECASE)
 # An infinitive by its ending («забрать», «везти», «прийти», «помочь»), less the everyday words that end the same way
 INFINITIVE = re.compile(r'\b(?!(?:\w*част[ьи]|\w+ост[ьи]|(?:обл|вл)аст[ьи]|шест[ьи]|(?:дев|дес|п|оп)ять|\w+дцать|память|хоть|пусть|чуть|путь|сеть|есть'
-                        r'|честь|треть|мать|печать|кровать|\w*ночь|дочь|речь|прочь)\b)\w*(?:[аеиоуыя]ть|[сз]т[ьи]|[йд]ти|чь)(?:ся|сь)?\b', re.IGNORECASE)
+                        r'|честь|треть|мать|печать|кровать|\w*ночь|дочь|речь|прочь|двести)\b)\w*(?:[аеиоуыя]ть|[сз]т[ьи]|[йд]ти|чь)(?:ся|сь)?\b', re.IGNORECASE)
+# What somebody says they will do, a closed list: «маму», «машину» and «встречу» end like a verb too
+WILL_DO = re.compile(
+    r'\b(?:(?:при|за|подъ?|отъ?|до|пере|вы|съ?|со|раз|рас|у|по|на|об?|про|в)?(?:вез(?:у|[её]м)|нес(?:у|[её]м)|вед(?:у|[её]м)|ед(?:у|ем)|йд(?:у|[её]м)'
+    r'|шл(?:ю|[её]м)|бер(?:у|[её]м)|бегу|бежим|звон(?:ю|им)|пиш(?:у|ем)|дела(?:ю|ем)|дам|дадим|смотр(?:ю|им)|говор(?:ю|им)|чита(?:ю|ем)|прав(?:лю|им)'
+    r'|готов(?:лю|им)|став(?:лю|им)|кин(?:у|ем)|леч(?:у|им)|летим|плач(?:у|им)|платим|лож(?:у|им)|каж(?:у|ем)|скаж(?:у|ем))|прид(?:у|[её]м)|куп(?:лю|им)'
+    r'|узна(?:ю|ем)|провер(?:ю|им)|реш(?:у|им)|помо(?:гу|жем)|возьм(?:у|[её]м)|оформ(?:лю|им)|законч(?:у|им)|верн(?:у|[её]м)|займ(?:у|[её]м)|встретим'
+    r'|встречусь|останусь|останемся|буду|будем)(?:сь|ся)?\b', re.IGNORECASE)
 WISH = re.compile(r'\b(?:хочу|хотим|хотел[аи]?|хотелось|планировал[аи]?|мог(?:ла|ли)?|думал[аи]?|мечтал[аи]?|надеял\w+|надо|нужн[аоы]|нужен'
                   r'|долж(?:ен|на|ны)|планиру\w+|собира\w+|постараюсь|могу|смогу)\b', re.IGNORECASE)
 WILL = re.compile(r"\b(?:i'll|will)\b", re.IGNORECASE)
+
+
+def _same_action(verb: str, infinitive: str) -> bool:
+    """«Заберу» and «забрать»: the start they share is longer than a prefix. When in doubt it is the same."""
+    verb, infinitive = verb.lower().replace('ё', 'е'), infinitive.strip().lower().replace('ё', 'е')
+    if re.match(r'(?:приду|придем)\s+прийти|пришл\w+\s+прислать|возьм\w+\s+взять|займ\w+\s+занять|(?:дам|дадим)\s+дать|ед(?:у|ем)\s+ехать',
+                f'{verb} {infinitive}'):
+        return True
+    prefix = re.match(r'(?:пере|при|про|под|раз|рас)?', verb).group(0)
+    return len(os.path.commonprefix([verb, infinitive])) >= max(3, len(prefix) + 1)
 
 
 def _refused(ahead: str, word: str, rest: str) -> bool:
@@ -3074,7 +3091,7 @@ def _refused(ahead: str, word: str, rest: str) -> bool:
         return True  # «завтра утром не смогу»: this very time
     # «Пришлю договор завтра, но созвониться не смогу»: another matter is refused. The verb stands in the same part
     # of the sentence, or in an earlier one that names no time: «Пришлю сегодня, а завтра созвониться не смогу»
-    said = ahead + word
+    said = ASIDE.sub(lambda aside: ' ' * len(aside[0]), ahead + word)  # «Привезу, к сожалению, завтра»: one part
     parts = [0, *(c.end() for c in CLAUSE.finditer(said))]
     part = parts[-1]
     # …and not one that is refused itself: «Сегодня не смогу, но пришлю договор, завтра, а созвониться не смогу»
@@ -3088,15 +3105,15 @@ def _refused(ahead: str, word: str, rest: str) -> bool:
            for p in (*PROMISE_VERBS, WILL) for v in p.finditer(said) if not NOT_AHEAD.search(said[:v.start()])):
         return False
     # Any other verb right before the time: «…, а оригинал привезу завтра, но остаться не смогу». Only when «но»
-    # names another matter, and nothing after the time says that the time is for something to be done, not promised:
-    # «Хочу завтра зайти, но не смогу», «Маму завтра надо забрать, но я не смогу».
+    # names another matter, not the same one: «Заберу маму завтра, но всё-таки забрать её не смогу» is taken back.
     but = BUT.search(plain)
-    matter = but and but[0] + ' ' + re.split('[,;—–]', rest[no.end():], maxsplit=1)[0]  # «остаться», «надолго остаться», «есть»
-    if (matter and (INFINITIVE.search(matter) or re.search(r'\bесть\b', matter, re.IGNORECASE)) and not INFINITIVE.search(plain[:but.start()])
-            # «Маму хочу завтра, но не смогу забрать», «Думал забрать маму завтра, но…»: «маму» only looks like a verb
-            and not WISH.search(ahead, part) and not INFINITIVE.search(ahead, part)
-            and any(not NOT_AHEAD.search(ahead[:v.start()]) for v in PROMISED.finditer(ahead, part))):
-        return False
+    if but and not INFINITIVE.search(plain[:but.start()]) and not WISH.search(said, part):
+        after = re.split(r'[,;—–()]|\s-\s|\b(?:потому|так\s+как|ведь|надо|нужно)\b', rest[no.end():], maxsplit=1, flags=re.IGNORECASE)[0]
+        matters = [m[0] for half in (but[0], after) for m in INFINITIVE.finditer(half)]
+        matters += re.findall(r'\bесть\s*$', but[0], re.IGNORECASE) + re.findall(r'^\s*есть\b', after, re.IGNORECASE)  # «но есть не буду»
+        verbs = [v[0] for v in WILL_DO.finditer(said, part) if not NOT_AHEAD.search(said[:v.start()])]
+        if matters and verbs and not any(_same_action(v, m) for v in verbs for m in matters):
+            return False
     another_day = any(re.search(r'[,;—–-]\s*(?:а\s+|но\s+)?$', before[:t.start()]) for p, _due, _day in PROMISE_TIMES
                       for t in p.finditer(before))
     return not another_day and not PROMISED.search(before)

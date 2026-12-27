@@ -2,7 +2,7 @@
 
 ## 1.19.3 — 2026-12-27
 
-- More sentences with a promise and a refusal are read right. «Передам документы завтра, но продать дом не смогу», «Пришлю сегодня, а привезу, к сожалению, завтра, но остаться не смогу» and «Обсудим договор завтра, но приехать не смогу» are due tomorrow. What follows «думал, что…» was only meant and is no promise, whatever the verb and the order of words: «Думал, что пришлю завтра, но приехать не смогу», «Я как раз думал, что привезу завтра, но собраться не смогу».
+- More sentences with a promise and a refusal are read right. «Передам документы завтра, но продать дом не смогу», «Пришлю сегодня, а привезу, к сожалению, завтра, но остаться не смогу» and «Обсудим договор завтра, но приехать не смогу» are due tomorrow. What follows «думал, что…» was only meant and is no promise with any verb: «Думал, что пришлю завтра, но приехать не смогу», «Я как раз думал, что привезу завтра, но собраться не смогу».
 
 ## 1.19.2 — 2026-12-27
 

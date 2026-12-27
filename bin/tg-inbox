@@ -3075,7 +3075,7 @@ _MEANT = r'(?:хотел[аи]?|хотелось|планировал[аи]?|д�
 MEANT = re.compile(rf'(?:^|[,;—–]|\s-\s|\b(?:а|но)\b)(?P<lead>[^,;—–]*?)\b{_MEANT}\b(?:(?P<told>[^,;—–]*?),?\s*\bчто\b(?!-)|\s*,\s*)', re.IGNORECASE)
 # «раз» joins only at the start: «Раз обещал, привезу», not «Я как раз думал», «Ещё раз думал»; «как-то» and «что-то» join nothing
 SUBORDINATE = re.compile(r'\b(?:как(?!\s+раз\b)|котор\w+|что|ч[её]м|кто|сколько|если|ты|вы)\b(?!-)|^\s*(?:(?:а|но|и|ну|уж)\s+)*раз\b', re.IGNORECASE)
-# «Думал, что…» rules every part after it up to one of these: «Думал, что доделаю, пришлю завтра, но…»
+# Where what was meant ends: «Думал, что приеду, но пришлю завтра», «Обещал, поэтому пришлю завтра»
 CONTRAST = re.compile(r'\b(?:но|а|однако|зато|поэтому|значит|так\s+что)\b|[;—–]|\s-\s', re.IGNORECASE)
 WILL = re.compile(r"\b(?:i'll|will)\b", re.IGNORECASE)
 
@@ -3096,6 +3096,19 @@ def _same_action(verb: str, infinitive: str) -> bool:
     prefix = PREFIX.match(verb)
     return (len(os.path.commonprefix([verb, infinitive])) >= max(3, 1 + len(prefix[0] if prefix else ''))
             or len(os.path.commonprefix([PREFIX.sub('', verb), PREFIX.sub('', infinitive)])) >= 3)
+
+
+def _planned(said: str, meant: re.Match, part: int) -> bool:
+    """Whether what starts at `part` was only meant, by «думал, что…» or «думал, …» before it."""
+    if meant['told'] is None:  # «Обещал, пришлю завтра», «Думал, поэтому пришлю завтра»: the reason of a promise
+        return meant.end() >= part and not re.search(r'обещал', meant[0], re.IGNORECASE) and not CONTRAST.match(said, meant.end())
+    # «…, что доделаю договор, пришлю завтра»: one more plan in between. Not a fact, a refusal or a plan with a time of its
+    # own: «…, что уже отправил, пришлю завтра», «…, что успею сегодня, пришлю завтра»
+    between = said[meant.end():part]
+    return not between.strip() or (
+        not CONTRAST.search(between) and not re.search(r'\bне\b', between, re.IGNORECASE)
+        and all(PROMISED.search(one) for one in between.split(',') if one.strip())
+        and not any(p.search(between) for p, _due, _day in PROMISE_TIMES))
 
 
 def _refused(ahead: str, word: str, rest: str) -> bool:
@@ -3122,11 +3135,9 @@ def _refused(ahead: str, word: str, rest: str) -> bool:
     refusals = [c.start() for c in CANNOT.finditer(said)]
     times = [found.start() for p, _due, _day in PROMISE_TIMES for found in p.finditer(said[:part])
              if not any(max(s for s in parts if s <= found.start()) <= r < found.start() for r in refusals)]
-    # …and not one that was only meant: «Думал, что пришлю завтра, но приехать не смогу». With no «что» it may be the reason
-    # of a promise: «Обещал, пришлю завтра, но…». A time named in between ends it: «Думал, что успею сегодня, пришлю завтра, но…»
+    # …and not one that was only meant: «Думал, что пришлю завтра, но приехать не смогу»
     wished = [m for m in MEANT.finditer(said) if not INFINITIVE.search(m['told'] or '') and not SUBORDINATE.search(m['lead'])]
-    planned = any(m['told'] is not None and not CONTRAST.search(said, m.end())
-                  and not any(p.search(said, m.end(), max(part, m.end())) for p, _due, _day in PROMISE_TIMES) for m in wished)
+    planned = any(_planned(said, m, part) for m in wished)
     # …and only when the refusal has a part of its own: in «…, а завтра созвониться не смогу» the time is the refused one
     if not planned and any(v.start() >= part or apart and all(any(min(at, v.start()) <= r < max(at, v.start()) for r in refusals) for at in times)
            for p in (*PROMISE_VERBS, WILL) for v in p.finditer(said) if not NOT_AHEAD.search(said[:v.start()])):

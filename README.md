@@ -102,7 +102,7 @@ The same as CI; no test touches the network:
 ```bash
 uvx ruff check bin/tg-inbox tests
 uv run --isolated --no-project --python 3.12 python3 -I -B tests/test_tg_inbox.py   # without Telethon: the fakes only
-uv run --no-project --python 3.12 --with telethon==1.46.0 --with morgunov-botkit==0.2.0 python3 -B tests/test_tg_inbox.py
+uv run --no-project --python 3.12 --with telethon==1.46.0 --with morgunov-botkit==0.4.0 python3 -B tests/test_tg_inbox.py
 ```
 
 ## What it creates outside the repo

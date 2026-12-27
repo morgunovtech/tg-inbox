@@ -102,7 +102,7 @@ tg-inbox — это MCP-сервер: один файл на Python, работ�
 ```bash
 uvx ruff check bin/tg-inbox tests
 uv run --isolated --no-project --python 3.12 python3 -I -B tests/test_tg_inbox.py   # без Telethon: только заглушки
-uv run --no-project --python 3.12 --with telethon==1.46.0 --with morgunov-botkit==0.2.0 python3 -B tests/test_tg_inbox.py
+uv run --no-project --python 3.12 --with telethon==1.46.0 --with morgunov-botkit==0.4.0 python3 -B tests/test_tg_inbox.py
 ```
 
 ## Что появляется вне репозитория

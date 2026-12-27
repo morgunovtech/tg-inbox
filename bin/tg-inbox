@@ -3107,7 +3107,7 @@ def _planned(said: str, meant: re.Match, part: int) -> bool:
     between = said[meant.end():part]
     return not between.strip() or (
         not CONTRAST.search(between) and not re.search(r'\bне\b', between, re.IGNORECASE)
-        and all(PROMISED.search(one) for one in between.split(',') if one.strip())
+        and all(any(verb.search(one) for verb in (WILL_DO, *PROMISE_VERBS)) for one in between.split(',') if one.strip())
         and not any(p.search(between) for p, _due, _day in PROMISE_TIMES))
 
 

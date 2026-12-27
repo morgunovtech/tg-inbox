@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.19.3 — 2026-12-27
+
+- More sentences with a promise and a refusal are read right. «Передам документы завтра, но продать дом не смогу», «Пришлю сегодня, а привезу, к сожалению, завтра, но остаться не смогу» and «Обсудим договор завтра, но приехать не смогу» are due tomorrow. What follows «думал, что…» was only meant and is no promise with any verb: «Думал, что пришлю завтра, но приехать не смогу», «Я как раз думал, что привезу завтра, но собраться не смогу».
+
 ## 1.19.2 — 2026-12-27
 
 - More secrets are masked in the texts tg-inbox returns: a key or a password under such a name in a dict or JSON, an `Authorization` header, a token in a URL, a bot token with letters right before it. The masking comes from botkit, now 0.4.0 instead of 0.2.0.

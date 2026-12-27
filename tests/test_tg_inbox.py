@@ -5,7 +5,7 @@ Telethon is not needed: a fake account plays Telegram behind the server's
 `Telegram` adapter, and the MCP side is fed JSON-RPC lines. With Telethon at
 hand one more class runs, RealTelethon: the request allowlist against
 Telethon's own request classes, still offline:
-  uv run --with telethon==1.46.0 --with morgunov-botkit==0.2.0 python3 tests/test_tg_inbox.py
+  uv run --with telethon==1.46.0 --with morgunov-botkit==0.4.0 python3 tests/test_tg_inbox.py
 
   python3 tests/test_tg_inbox.py        (or python -m unittest discover -s tests)
 """

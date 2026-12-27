@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["telethon==1.46.0", "morgunov-botkit==0.2.0"]
+# dependencies = ["telethon==1.46.0", "morgunov-botkit==0.4.0"]
 # ///
 """tg-inbox — MCP server: Claude reads and triages the owner's own Telegram, and answers and tidies it after the owner's yes.
 
@@ -140,7 +140,7 @@ import zoneinfo
 from pathlib import Path
 from typing import NamedTuple
 
-VERSION = '1.19.1'
+VERSION = '1.19.2'
 PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 
 DIALOG_SCAN = 500      # dialogs looked through per list

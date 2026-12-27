@@ -33,5 +33,5 @@ jobs:
       # The fakes alone first, then the same tests against Telethon's own classes.
       - run: python -B tests/test_tg_inbox.py
       # Wheels only: no setup script runs, except pyaes (Telethon's pure-Python AES), published as source alone.
-      - run: python -m pip install --quiet --only-binary ':all:' --no-binary pyaes telethon==1.46.0 morgunov-botkit==0.2.0
+      - run: python -m pip install --quiet --only-binary ':all:' --no-binary pyaes telethon==1.46.0 morgunov-botkit==0.4.0
       - run: python -B tests/test_tg_inbox.py

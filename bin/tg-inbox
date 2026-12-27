@@ -3067,6 +3067,9 @@ WILL_DO = re.compile(
     r'|встречусь|останусь|останемся|буду|будем|загляну|заглянем|(?:за|под)скоч(?:у|им)|съез(?:жу|дим)|схо(?:жу|дим)|захва(?:чу|тим)'
     r'|достан(?:у|ем)|(?:за|от)кро(?:ю|ем)|объясн(?:ю|им)|забронирую|обсу(?:жу|дим)|отме(?:чу|тим)|нач(?:ну|н[её]м)|получ(?:у|им)|напомн(?:ю|им)'
     r'|добав(?:лю|им)|заполн(?:ю|им)|соглас(?:ую|уем)|организу(?:ю|ем)|распечата(?:ю|ем)|поменя(?:ю|ем))(?:сь|ся)?\b', re.IGNORECASE)
+# …its forms that are no plan: «сейчас говорю с вами», «заказал еду»; «сейчас доделаю», «куплю еду» stay one
+NO_PLAN = re.compile(r'\b(?:сейчас|уже)\s+(?:говор(?:ю|им)|дела(?:ю|ем)|чита(?:ю|ем)|смотр(?:ю|им)|пиш(?:у|ем)|звон(?:ю|им)|ед(?:у|ем))\b'
+                     r'|(?<=\w\s)(?<!\bя\s)еду\b', re.IGNORECASE)
 WISH = re.compile(r'\b(?:хочу|хотим|хотел[аи]?|хотелось|планировал[аи]?|мог(?:ла|ли)?|думал[аи]?|мечтал[аи]?|надеял\w+|надо|нужн[аоы]|нужен'
                   r'|долж(?:ен|на|ны)|планиру\w+|собира\w+|постараюсь|могу|смогу)\b', re.IGNORECASE)
 # …and what the time was only meant for: «Думал, что приеду завтра, но выбраться не смогу», «Думал, приеду завтра». The word
@@ -3107,9 +3110,9 @@ def _planned(said: str, meant: re.Match, part: int) -> bool:
     between = said[meant.end():part]
     return not between.strip() or (
         not CONTRAST.search(between) and not CONTRAST.match(said[part:].lstrip())   # «…, что приеду, поэтому пришлю завтра»
-        # «сейчас говорю», «заказал еду»: the forms of WILL_DO that are no plan
-        and not re.search(r'\b(?:не|сейчас|уже|еду)\b', between, re.IGNORECASE)
-        and all(any(verb.search(one) for verb in (WILL_DO, *PROMISE_VERBS)) for one in between.split(',') if one.strip())
+        and not re.search(r'\bне\b', between, re.IGNORECASE)
+        and all(any(verb.search(NO_PLAN.sub(' ', one)) for verb in (WILL_DO, *PROMISE_VERBS))
+                for one in between.split(',') if one.strip())
         and not any(p.search(between) for p, _due, _day in PROMISE_TIMES))
 
 

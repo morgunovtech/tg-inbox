@@ -3074,7 +3074,9 @@ WISH = re.compile(r'\b(?:хочу|хотим|хотел[аи]?|хотелось|
 _MEANT = r'(?:хотел[аи]?|хотелось|планировал[аи]?|думал[аи]?|мечтал[аи]?|надеял\w+|обещал[аи]?|собирал\w+|рассчитывал[аи]?)'
 MEANT = re.compile(rf'(?:^|[,;—–]|\s-\s|\b(?:а|но)\b)(?P<lead>[^,;—–]*?)\b{_MEANT}\b(?:(?P<told>[^,;—–]*?),?\s*\bчто\b(?!-)|\s*,\s*)', re.IGNORECASE)
 # «раз» joins only at the start: «Раз обещал, привезу», not «Я как раз думал», «Ещё раз думал»; «как-то» and «что-то» join nothing
-SUBORDINATE = re.compile(r'\b(?:как(?!\s+раз\b)|котор\w+|что|ч[её]м|кто|сколько|если|ты|вы)\b(?!-)|^\s*(?:ну\s+|уж\s+)?раз\b', re.IGNORECASE)
+SUBORDINATE = re.compile(r'\b(?:как(?!\s+раз\b)|котор\w+|что|ч[её]м|кто|сколько|если|ты|вы)\b(?!-)|^\s*(?:(?:а|но|и|ну|уж)\s+)*раз\b', re.IGNORECASE)
+# «Думал, что…» rules every part after it up to one of these: «Думал, что доделаю, пришлю завтра, но…»
+CONTRAST = re.compile(r'\b(?:но|а|однако|зато|поэтому|значит|так\s+что)\b|[;—–]|\s-\s', re.IGNORECASE)
 WILL = re.compile(r"\b(?:i'll|will)\b", re.IGNORECASE)
 
 
@@ -3120,17 +3122,20 @@ def _refused(ahead: str, word: str, rest: str) -> bool:
     refusals = [c.start() for c in CANNOT.finditer(said)]
     times = [found.start() for p, _due, _day in PROMISE_TIMES for found in p.finditer(said[:part])
              if not any(max(s for s in parts if s <= found.start()) <= r < found.start() for r in refusals)]
-    # …and not one that was only meant: «Думал, что пришлю завтра, но приехать не смогу»
-    meant = any(m.end() >= part and not INFINITIVE.search(m['told'] or '') and not SUBORDINATE.search(m['lead']) for m in MEANT.finditer(said))
+    # …and not one that was only meant: «Думал, что пришлю завтра, но приехать не смогу». With no «что» it may be the reason
+    # of a promise: «Обещал, пришлю завтра, но…». A time named in between ends it: «Думал, что успею сегодня, пришлю завтра, но…»
+    wished = [m for m in MEANT.finditer(said) if not INFINITIVE.search(m['told'] or '') and not SUBORDINATE.search(m['lead'])]
+    planned = any(m['told'] is not None and not CONTRAST.search(said, m.end())
+                  and not any(p.search(said, m.end(), max(part, m.end())) for p, _due, _day in PROMISE_TIMES) for m in wished)
     # …and only when the refusal has a part of its own: in «…, а завтра созвониться не смогу» the time is the refused one
-    if not meant and any(v.start() >= part or apart and all(any(min(at, v.start()) <= r < max(at, v.start()) for r in refusals) for at in times)
+    if not planned and any(v.start() >= part or apart and all(any(min(at, v.start()) <= r < max(at, v.start()) for r in refusals) for at in times)
            for p in (*PROMISE_VERBS, WILL) for v in p.finditer(said) if not NOT_AHEAD.search(said[:v.start()])):
         return False
     # Any other verb right before the time: «…, а оригинал привезу завтра, но остаться не смогу». Only when «но»
     # names another matter, not the same one: «Заберу маму завтра, но всё-таки забрать её не смогу» is taken back.
     but = BUT.search(plain)
     told = [m.end() for m in MEANT.finditer(said) if INFINITIVE.search(m['told'] or '')]  # «Хотел сказать что приеду завтра»
-    if but and not meant and not INFINITIVE.search(plain[:but.start()]) and not WISH.search(said, max([part, *told])):
+    if but and not planned and not any(m.end() >= part for m in wished) and not INFINITIVE.search(plain[:but.start()]) and not WISH.search(said, max([part, *told])):
         after = re.split(r'[,;—–()]|\s-\s|\b(?:потому|так\s+как|ведь|надо|нужно)\b', rest[no.end():], maxsplit=1, flags=re.IGNORECASE)[0]
         matters = [m[0] for half in (but[0], after) for m in INFINITIVE.finditer(half)]
         matters += re.findall(r'\bесть\s*$', but[0], re.IGNORECASE) + re.findall(r'^\s*есть\b', after, re.IGNORECASE)  # «но есть не буду»
@@ -3139,6 +3144,9 @@ def _refused(ahead: str, word: str, rest: str) -> bool:
             return False
     another_day = any(re.search(r'[,;—–-]\s*(?:а\s+|но\s+)?$', before[:t.start()]) for p, _due, _day in PROMISE_TIMES
                       for t in p.finditer(before))
+    if planned:  # «Думал, что завтра пришлю, но…»: the verb after the time was meant too
+        turn = CONTRAST.search(before)
+        before = before[turn.start():] if turn else ''
     return not another_day and not PROMISED.search(before)
 
 

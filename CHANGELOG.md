@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.19.4 — 2026-12-28
+
+- Three more kinds of sentences after «думал, что…» are read right. «Еду» is told apart as food and as going: «Думал, что еду уже заказали, пришлю завтра, но приехать не смогу» is due tomorrow, «Думал, что я тоже еду к вам, пришлю завтра, но приехать не смогу» is no promise. And what is being done right now is no plan with more verbs and with «я» in between: «Думал, что уже везу документы, пришлю завтра, но приехать не смогу» is due tomorrow.
+
 ## 1.19.3 — 2026-12-27
 
 - More sentences with a promise and a refusal are read right. «Передам документы завтра, но продать дом не смогу», «Пришлю сегодня, а привезу, к сожалению, завтра, но остаться не смогу» and «Обсудим договор завтра, но приехать не смогу» are due tomorrow. What follows «думал, что…» was only meant and is no promise with any verb: «Думал, что пришлю завтра, но приехать не смогу», «Я как раз думал, что привезу завтра, но собраться не смогу».

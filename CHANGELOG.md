@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.19.5 — 2026-12-29
+
+- Two more kinds of «еду» after «думал, что…» are read as going, not as food: with an adjective before the noun («Думал, что я еду к вам в новом жакете, пришлю завтра, но приехать не смогу») and with an adverb before the destination («еду быстро к вам»). Neither is a promise any more.
+
 ## 1.19.4 — 2026-12-28
 
 - Three more kinds of sentences after «думал, что…» are read right. «Еду» is told apart as food and as going: «Думал, что еду уже заказали, пришлю завтра, но приехать не смогу» is due tomorrow, «Думал, что я тоже еду к вам, пришлю завтра, но приехать не смогу» is no promise. And what is being done right now is no plan with more verbs and with «я» in between: «Думал, что уже везу документы, пришлю завтра, но приехать не смогу» is due tomorrow.

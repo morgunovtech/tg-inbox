@@ -2,7 +2,7 @@
 
 ## 1.19.5 — 2026-12-29
 
-- Two more kinds of «еду» after «думал, что…» are read as going, not as food. A noun that ends like a verb no longer counts as one when an adjective stands before it: «жакет», «пакет», «карета», «газета», «буфет», «самолёт», «вертолёт» («Думал, что я еду к вам в новом жакете, пришлю завтра, но приехать не смогу»). And one of these words may stand before the destination: «быстро», «медленно», «срочно», «спокойно», «прямо», «сразу», «напрямую» («еду быстро к вам»). Neither is a promise any more.
+- Two more kinds of «еду» after «думал, что…» are read as going, not as food. A noun that ends like a verb no longer counts as one when an adjective stands before it: «жакет», «пакет», «карета», «газета», «буфет», «самолёт», «вертолёт» («Думал, что я еду к вам в новом жакете, пришлю завтра, но приехать не смогу»). And one of these words may stand before the destination: «быстро», «медленно», «срочно», «спокойно», «прямо», «сразу», «напрямую» («еду быстро к вам»). Neither is a promise any more. «Съем», «съест», «съедим» after «еду» mean food.
 
 ## 1.19.4 — 2026-12-28
 

@@ -121,6 +121,7 @@ uv run --no-project --python 3.12 --with telethon==1.46.0 --with morgunov-botkit
 | Config | `$XDG_CONFIG_HOME/tg-inbox/` (default `~/.config/tg-inbox/`) | delete the folder |
 | Journal and session | `$XDG_STATE_HOME/tg-inbox/` (default `~/.local/state/tg-inbox/`), and `session_dir` if the config sets one | delete the folder; in a shared `session_dir`, only `telegram.session` |
 | Downloads | `tg-inbox-media` in `$TMPDIR`, or where `python3 -c 'import tempfile; print(tempfile.gettempdir())'` points when `TMPDIR` is unset | delete the folder |
+| SonarQube Cloud: the project `morgunovtech_tg-inbox2` (automatic analysis, no token here) and its GitHub App on this repository | sonarcloud.io; GitHub → Settings → Applications | delete the project on sonarcloud.io, remove the repository from the app's installation |
 
 ## Removing it completely
 
